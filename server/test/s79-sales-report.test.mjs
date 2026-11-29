@@ -54,6 +54,7 @@ let ctx
 beforeAll(async () => {
   ctx = await setupApp()
   setSetting(ctx.db, 'im.feishu', { appId: 'cli_s79', appSecret: 'sec_s79' })
+  setSetting(ctx.db, 'sales', { targetTableId: '' }) // S83：目标节默认读位表——本套件保持零触网，关闭（S83 套件自测）
 })
 afterAll(() => ctx?.db.close())
 
