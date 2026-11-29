@@ -1,23 +1,73 @@
 // S79（v0.94，design.md K79）销售域·每日汇总播报：今日/本月单数与金额、按小助手分布、待补发数
 // 以**飞书汇总卡片**推送销售群（K41 确定性模板；卡片发送失败自动降级纯文本补发——S55 必达语义）。
+// S83（v0.98，K86）：当日命中「成交目标设定表」区间时增播目标进度（实时读表；无命中/读取失败省节不阻塞）。
 // 日级幂等——当日已成功播报（scheduler_runs 有 ok 行）不重发，force 可越（S67-5 手动语义）。
 
 import { getSetting } from '../engine/settings.js'
-import { salesSummary } from '../engine/sales.js'
+import { salesSummary, targetProgress } from '../engine/sales.js'
 import { opsSummary } from '../engine/ops.js'
 import { today } from '../db/time.js'
 import { buildSalesDailyCard } from './bot/cards.js'
 import * as feishu from './connectors/feishu.js'
 
 const fmt = (n) => `¥${Number(n).toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`
+const ratePct = (rate) => `${(rate * 100).toFixed(1)}%`
+
+/** 目标进度行（S83；卡片与降级文本同口径，展示层各自持有格式化——salesMoney/fmt 同款约定）。 */
+const targetLine = (t) =>
+  `🎯 目标进度（${t.start} ~ ${t.end}）：区间累计 ${fmt(t.doneAmount)} / ${fmt(t.targetAmount)}，完成率 ${ratePct(t.rate)}，剩余 ${t.daysLeft} 天`
+
+/**
+ * S83 目标行解析：位表行（bitableListRecords 返回体）→ [{ start, end, amount }]。
+ * datetime 格元为 epoch ms，转北京日历日（S19）；缺开始/截止/金额或金额 ≤0 的行跳过（表内空白行不炸）。
+ */
+export function parseTargetRows(rows) {
+  const out = []
+  for (const row of rows ?? []) {
+    const f = row?.fields || {}
+    const start = typeof f['目标开始日期'] === 'number' ? today(f['目标开始日期']) : null
+    const end = typeof f['目标截止日期'] === 'number' ? today(f['目标截止日期']) : null
+    const amount = Number(f['目标金额'])
+    if (!start || !end || !(amount > 0)) continue
+    out.push({ start, end, amount })
+  }
+  return out
+}
+
+/** S83 区间匹配：start ≤ day ≤ end 含边界（起止日当天均算进行中）；多条命中取开始日最晚、同始取截止最晚；无命中 null。 */
+export function pickTargetInterval(targets, day) {
+  let best = null
+  for (const t of targets ?? []) {
+    if (!(t.start <= day && day <= t.end)) continue
+    if (!best || t.start > best.start || (t.start === best.start && t.end > best.end)) best = t
+  }
+  return best
+}
+
+/**
+ * S83 目标节装配（K86）：targetTableId/baseToken 未配置 → 不触网直接省节；实时读表 → 解析 → 匹配 → 进度。
+ * 读取链任一失败 → { target: null, targetError }——省节不阻塞日报必达（S55），错误随播报返回值可见。
+ */
+async function resolveTarget(db, { feishuCfg, salesCfg, day }) {
+  const tableId = String(salesCfg.targetTableId || '').trim()
+  if (!tableId || !salesCfg.baseToken) return { target: null }
+  try {
+    const rows = parseTargetRows(await feishu.bitableListRecords(feishuCfg, salesCfg.baseToken, tableId))
+    const picked = pickTargetInterval(rows, day)
+    return { target: picked ? targetProgress(db, { day, target: picked }) : null }
+  } catch (e) {
+    return { target: null, targetError: e.message }
+  }
+}
 
 /** 降级/兜底播报文案（纯函数，与卡片三节同口径；卡片投递失败时补发）。 */
-export function buildSalesReportText({ day, sales, ops }) {
+export function buildSalesReportText({ day, sales, ops, target }) {
   const lines = [
     `📊 销售日报 ${day}`,
     `今日成交 ${sales.today.count} 单，合计 ${fmt(sales.today.amount)}`,
     `本月累计 ${sales.month.count} 单，合计 ${fmt(sales.month.amount)}`,
   ]
+  if (target) lines.push(targetLine(target))
   if (sales.byProduct && sales.byProduct.length) {
     lines.push('本月产品成交明细：')
     for (const p of sales.byProduct) lines.push(`  ${p.product}：${p.n} 单 ${fmt(p.amount)}`)
@@ -41,8 +91,9 @@ export function buildSalesReportText({ day, sales, ops }) {
 /**
  * 每日汇总播报（调度器 salesReportCron / 手动触发）。
  * opts.send 双通道注入 { card, text }（测试收集/故障注入）；缺省走飞书真实投递。
- * opts.day 显式指定汇总日（缺省北京今日，S19）——同时驱动幂等窗口锚点。
- * 返回 { pushed, day, text } 或 { pushed: false, reason }；降级后仍失败上抛（调度器落台账）。
+ * opts.day 显式指定汇总日（缺省北京今日，S19）——同时驱动幂等窗口锚点与目标区间匹配（S83）。
+ * 返回 { pushed, day, text, targetError? } 或 { pushed: false, reason }；降级后仍失败上抛（调度器落台账）。
+ * targetError 仅在目标表读取失败时出现（S83 省节不阻塞；undefined = 目标链路正常）。
  */
 export async function dailySalesReport(db, { send, force = false, day = today() } = {}) {
   const salesCfg = getSetting(db, 'sales')
@@ -59,8 +110,9 @@ export async function dailySalesReport(db, { send, force = false, day = today() 
 
   const s = salesSummary(db, { day })
   const o = opsSummary(db, { day }) // S81：运营动作与对账（无日报数据时 rows 为空，卡片自动省节）
-  const cardPayload = buildSalesDailyCard({ day, sales: s, ops: o })
-  const fallbackText = buildSalesReportText({ day, sales: s, ops: o })
+  const { target, targetError } = await resolveTarget(db, { feishuCfg, salesCfg, day }) // S83：无命中/失败省节
+  const cardPayload = buildSalesDailyCard({ day, sales: s, ops: o, target })
+  const fallbackText = buildSalesReportText({ day, sales: s, ops: o, target })
   const reply = send || {
     card: (c) => feishu.sendCard(feishuCfg, salesCfg.chatId, c),
     text: (t) => feishu.sendText(feishuCfg, salesCfg.chatId, t),
@@ -69,7 +121,7 @@ export async function dailySalesReport(db, { send, force = false, day = today() 
     await reply.card(cardPayload)
   } catch (e) {
     await reply.text(fallbackText) // 卡片失败降级纯文本（S55 必达；仍失败则上抛）
-    return { pushed: true, day: s.day, text: fallbackText, degraded: true, error: e.message }
+    return { pushed: true, day: s.day, text: fallbackText, degraded: true, error: e.message, targetError }
   }
-  return { pushed: true, day: s.day, card: cardPayload, text: fallbackText }
+  return { pushed: true, day: s.day, card: cardPayload, text: fallbackText, targetError }
 }

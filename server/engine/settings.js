@@ -116,10 +116,10 @@ const VALIDATORS = {
   // S79（v0.94，K79）：销售域坐标——三项均须非空字符串（trim 后判空）；存在性（群/表是否真实可达）
   // 不在保存时拦，抽取/同步运行时判定并回原因（S22 同构：未配全=跳过）。
   sales(value) {
-    // ops/leads 两表 id 允许空串（建表前默认空）；chatId/baseToken/tableId 三主坐标须非空
-    for (const k of ['chatId', 'baseToken', 'tableId', 'opsTableId', 'leadsTableId']) {
+    // ops/leads/target 三表 id 允许空串（建表前默认空/S83 空=播报省目标节）；chatId/baseToken/tableId 三主坐标须非空
+    for (const k of ['chatId', 'baseToken', 'tableId', 'opsTableId', 'leadsTableId', 'targetTableId']) {
       if (value?.[k] === undefined) continue
-      const must = !['opsTableId', 'leadsTableId'].includes(k)
+      const must = !['opsTableId', 'leadsTableId', 'targetTableId'].includes(k)
       if (typeof value[k] !== 'string' || (must && !value[k].trim())) {
         throw Object.assign(new Error(`sales.${k} 须为字符串${must ? '且非空' : '（运营表可空）'}`), { statusCode: 400 })
       }

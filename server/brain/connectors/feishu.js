@@ -467,6 +467,26 @@ export async function feishuApi(cfg, path, { method = 'GET', body, query } = {})
   return data?.data || {}
 }
 
+// —— S83（v0.98，K86）位表读原语：多维表格 records 全量拉取（连接器首个位表读路径）——
+
+/**
+ * 拉取一张位表数据表的全量记录（page_size 500 + page_token 分页；S83 目标设定表等小表一页即尽）。
+ * 返回 [{ recordId, fields }]——fields 键为位表字段名（中文表头原样）；datetime 格元为 epoch ms。
+ * 错误沿 feishuApi 上抛（statusCode 502），调用方决定降级语义。
+ */
+export async function bitableListRecords(cfg, baseToken, tableId) {
+  const out = []
+  let pageToken = ''
+  do {
+    const query = { page_size: '500' }
+    if (pageToken) query.page_token = pageToken
+    const data = await feishuApi(cfg, `/bitable/v1/apps/${baseToken}/tables/${tableId}/records`, { query })
+    for (const r of data.records || []) out.push({ recordId: r.record_id, fields: r.fields || {} })
+    pageToken = data.has_more ? data.page_token : ''
+  } while (pageToken)
+  return out
+}
+
 /** 飞书返回 snake_case（node_token/obj_token/obj_type/space_id）——归一为 camelCase 供引擎使用。 */
 function normalizeWikiNode(node) {
   if (!node) return null
