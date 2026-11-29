@@ -19,6 +19,7 @@ export const TASKS = [
   { key: 'morning', cronKey: 'morningCron', enabledKey: 'morningEnabled' }, // S68 每日项目群晨报（runner 内项目级日幂等）
   { key: 'salesExtraction', cronKey: 'salesCron', enabledKey: 'salesEnabled' }, // S79 销售报单抽取（游标幂等增量；配置未全时 runner 内跳过）
   { key: 'salesReport', cronKey: 'salesReportCron', enabledKey: 'salesReportEnabled' }, // S79 销售每日汇总播报（runner 内日级幂等）
+  { key: 'salesBitableSync', cronKey: 'salesBitableCron', enabledKey: 'salesBitableSyncEnabled' }, // S84 位表回灌（非管线行位表→库，全表 upsert 幂等；配置未全时 runner 内跳过）
 ]
 
 const DEFAULT_RUNNERS = {
@@ -35,6 +36,7 @@ const DEFAULT_RUNNERS = {
   morning: async (db, { llm }) => (await import('./morningPush.js')).dailyProjectMorningPush(db, { llm }),
   salesExtraction: async (db, { llm }) => (await import('./salesExtract.js')).runSalesExtraction(db, { llm }),
   salesReport: async (db) => (await import('./salesReport.js')).dailySalesReport(db, { force: false }),
+  salesBitableSync: async (db) => (await import('./salesBitableSync.js')).ingestBitableDeals(db),
 }
 
 /** 纯判定：给定调度配置（含 cron 与 enabled）与各任务上次运行时刻，返回此刻应跑的任务 key 数组。
@@ -56,6 +58,7 @@ export function dueTasks(cfg, lastRuns, nowMs) {
 export function initialLastRun(db, taskKey, nowMs) {
   if (taskKey === 'digest') return bjDayStartMs(nowMs)
   if (taskKey === 'salesReport') return bjDayStartMs(nowMs) // S79：日级幂等锚今日零点——停机跨时点当日补发（同 digest）
+  if (taskKey === 'salesBitableSync') return bjDayStartMs(nowMs) // S84：日级锚——停机跨 22:00 补跑（全表 upsert 天然幂等）
   if (taskKey !== 'report') return nowMs
   const dayStart = bjDayStartMs(nowMs) // 「今日」按北京日（S19）
   const lastPush = db

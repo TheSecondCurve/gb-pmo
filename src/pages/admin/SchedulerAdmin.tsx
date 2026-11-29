@@ -23,6 +23,7 @@ const TASK_META: { key: string; cronKey: string; enabledKey: string; label: stri
   { key: 'digest', cronKey: 'digestCron', enabledKey: 'digestEnabled', label: '每周梳理与周报', desc: '牵头人项目梳理 + 老板周报，周级幂等（S49）' },
   { key: 'salesExtraction', cronKey: 'salesCron', enabledKey: 'salesEnabled', label: '销售报单抽取', desc: '拉报单群消息记账 + 同步多维表格 + 凭证截图归档（群/表坐标在「外部依赖→销售域」，默认关，S79/S80）' },
   { key: 'salesReport', cronKey: 'salesReportCron', enabledKey: 'salesReportEnabled', label: '销售每日汇总播报', desc: '当日成交汇总卡片推销售群（日级幂等，S79）' },
+  { key: 'salesBitableSync', cronKey: 'salesBitableCron', enabledKey: 'salesBitableSyncEnabled', label: '销售位表回灌', desc: '多维表格手工/迁移成交行同步入库（以位表为准，新增+更新、删行不镜像；幂等可重跑，S84）' },
 ]
 
 /** 手动运行结果一行摘要：晨报/周报类 {results:[...]} 汇总数，其余截断 JSON。 */
