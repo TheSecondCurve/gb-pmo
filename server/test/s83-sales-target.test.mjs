@@ -219,6 +219,61 @@ describe('S83-4 卡片与降级文本（同位置同口径；降级链不阻塞�
       expect(JSON.stringify(cards[0])).not.toContain('目标进度')
     } finally { s.restore() }
   })
+
+  it('S83-4b: 周期外降级本月口径（v0.99.1）——端到端卡片含「目标进度（本月）」，分母取最近设定目标', async () => {
+    ctx.db.prepare('DELETE FROM sales_records').run()
+    insertSalesRecord(ctx.db, { messageId: 'om_83f', orderNo: 'T83F', dealDay: '2027-01-10', dealTs: Date.parse('2027-01-10T10:00:00+08:00'), amount: 12345, product: '2026女商私董', assistant: '漫漫', customerNick: 'c' })
+    setSetting(ctx.db, 'sales', { targetTableId: TARGET_TABLE })
+    const D2 = '2027-01-15' // 11-13~12-31 周期外
+    const records = [
+      { record_id: 'recOld', fields: { 目标开始日期: Date.parse('2026-01-01T00:00:00+08:00'), 目标截止日期: Date.parse('2026-06-30T00:00:00+08:00'), 目标金额: 100000 } },
+      ...TARGET_RECORDS, // 最近设定（开始日最晚）= 11-13~12-31 ¥300,000
+    ]
+    const s = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', () => ({ code: 0, data: { records, has_more: false } })]])
+    const cards = []; const texts = []
+    try {
+      const r = await dailySalesReport(ctx.db, { send: mk(cards, texts), force: true, day: D2 })
+      expect(r.pushed).toBe(true)
+      const flat = JSON.stringify(cards[0])
+      expect(flat).toContain('**目标进度**（本月）')
+      expect(flat).toContain('12,345') // 分子 = 当日自然月累计
+      expect(flat).toContain('300,000') // 分母 = 最近设定目标（非最旧 100,000）
+      expect(flat).not.toContain('100,000')
+      expect(flat).toContain('4.1%')
+      expect(flat).not.toContain('剩余') // 周期外无剩余天数
+      expect(texts).toEqual([]) // 卡片正常，不降级
+    } finally { s.restore() }
+  })
+
+  it('S83-4c: 目标表无有效行（仅空白行）→ 目标节省略（本月降级也不做）', async () => {
+    seed()
+    setSetting(ctx.db, 'sales', { targetTableId: TARGET_TABLE })
+    const blankOnly = TARGET_RECORDS.map((r) => ({ record_id: r.record_id, fields: {} }))
+    const s = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', () => ({ code: 0, data: { records: blankOnly, has_more: false } })]])
+    const cards = []; const texts = []
+    try {
+      const r = await dailySalesReport(ctx.db, { send: mk(cards, texts), force: true, day: D })
+      expect(r.pushed).toBe(true)
+      expect(JSON.stringify(cards[0])).not.toContain('目标进度')
+    } finally { s.restore() }
+  })
+
+  it('S83-4d: 本月口径渲染（v0.99.1）——「目标进度（本月）」无剩余天数；无 scope 对象按周期形态兼容', () => {
+    seed()
+    const sales = salesSummary(ctx.db, { day: D })
+    const month = { scope: 'month', start: '2027-01-01', end: '2027-01-31', targetAmount: 300000, doneAmount: 12345, rate: 12345 / 300000 }
+    const card = buildSalesDailyCard({ day: '2027-01-15', sales, ops: null, target: month })
+    const line = card.elements[2].text.content
+    expect(line).toContain('**目标进度**（本月）')
+    expect(line).toContain('本月累计 ¥12,345 / ¥300,000')
+    expect(line).toContain('完成率 4.1%')
+    expect(line).not.toContain('剩余')
+    const text = buildSalesReportText({ day: '2027-01-15', sales, ops: null, target: month })
+    expect(text).toContain('🎯 目标进度（本月）：本月累计 ¥12,345 / ¥300,000，完成率 4.1%')
+    // 无 scope（旧形态对象）按周期口径渲染（兼容）
+    const period = { start: '2026-11-13', end: '2026-12-31', targetAmount: 300000, doneAmount: 16299, rate: 16299 / 300000, daysLeft: 33 }
+    expect(buildSalesDailyCard({ day: D, sales, ops: null, target: period }).elements[2].text.content).toContain('剩余 33 天')
+  })
 })
 
 describe('S83-5 配置：默认即生产表 id、可改可空、非法值 400', () => {

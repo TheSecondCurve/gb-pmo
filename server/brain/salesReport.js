@@ -1,21 +1,24 @@
 // S79（v0.94，design.md K79）销售域·每日汇总播报：今日/本月单数与金额、按小助手分布、待补发数
 // 以**飞书汇总卡片**推送销售群（K41 确定性模板；卡片发送失败自动降级纯文本补发——S55 必达语义）。
-// S83（v0.98，K86）：当日命中「成交目标设定表」区间时增播目标进度（实时读表；无命中/读取失败省节不阻塞）。
+// S83（v0.98，K86）：目标进度节——当日命中「成交目标设定表」区间按周期口径；v0.99.1（K86 修订）周期外
+// 降级本月口径（本月累计/最近设定目标金额），目标节永不缺席（仅表无有效行/读取失败省节，不阻塞必达）。
 // 日级幂等——当日已成功播报（scheduler_runs 有 ok 行）不重发，force 可越（S67-5 手动语义）。
 
 import { getSetting } from '../engine/settings.js'
 import { salesSummary, targetProgress } from '../engine/sales.js'
 import { opsSummary } from '../engine/ops.js'
-import { today } from '../db/time.js'
+import { today, monthStartOf, nextMonthStartOf, addDays } from '../db/time.js'
 import { buildSalesDailyCard } from './bot/cards.js'
 import * as feishu from './connectors/feishu.js'
 
 const fmt = (n) => `¥${Number(n).toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`
 const ratePct = (rate) => `${(rate * 100).toFixed(1)}%`
 
-/** 目标进度行（S83；卡片与降级文本同口径，展示层各自持有格式化——salesMoney/fmt 同款约定）。 */
-const targetLine = (t) =>
-  `🎯 目标进度（${t.start} ~ ${t.end}）：区间累计 ${fmt(t.doneAmount)} / ${fmt(t.targetAmount)}，完成率 ${ratePct(t.rate)}，剩余 ${t.daysLeft} 天`
+/** 目标进度行（S83；卡片与降级文本同口径，展示层各自持有格式化——salesMoney/fmt 同款约定）。
+ *  v0.99.1 两形态：period=区间累计+剩余天数（默认，兼容无 scope 旧对象）；month=本月累计，无剩余天数。 */
+const targetLine = (t) => t.scope === 'month'
+  ? `🎯 目标进度（本月）：本月累计 ${fmt(t.doneAmount)} / ${fmt(t.targetAmount)}，完成率 ${ratePct(t.rate)}`
+  : `🎯 目标进度（${t.start} ~ ${t.end}）：区间累计 ${fmt(t.doneAmount)} / ${fmt(t.targetAmount)}，完成率 ${ratePct(t.rate)}，剩余 ${t.daysLeft} 天`
 
 /**
  * S83 目标行解析：位表行（bitableListRecords 返回体）→ [{ start, end, amount }]。
@@ -34,27 +37,51 @@ export function parseTargetRows(rows) {
   return out
 }
 
+/** 「更新」比较器：开始日更晚者新，同始取截止最晚（S83 区间命中与 v0.99.1 本月降级分母共用）。 */
+const isLaterTarget = (t, best) => !best || t.start > best.start || (t.start === best.start && t.end > best.end)
+
 /** S83 区间匹配：start ≤ day ≤ end 含边界（起止日当天均算进行中）；多条命中取开始日最晚、同始取截止最晚；无命中 null。 */
 export function pickTargetInterval(targets, day) {
   let best = null
   for (const t of targets ?? []) {
     if (!(t.start <= day && day <= t.end)) continue
-    if (!best || t.start > best.start || (t.start === best.start && t.end > best.end)) best = t
+    if (isLaterTarget(t, best)) best = t
   }
   return best
 }
 
+/** v0.99.1 本月降级口径的分母锚：最近设定的目标行（开始日最晚、同始取截止最晚）；无有效行 null。 */
+export function latestTarget(targets) {
+  let best = null
+  for (const t of targets ?? []) if (isLaterTarget(t, best)) best = t
+  return best
+}
+
 /**
- * S83 目标节装配（K86）：targetTableId/baseToken 未配置 → 不触网直接省节；实时读表 → 解析 → 匹配 → 进度。
- * 读取链任一失败 → { target: null, targetError }——省节不阻塞日报必达（S55），错误随播报返回值可见。
+ * S83 目标节装配（K86；v0.99.1 K86 修订）：targetTableId/baseToken 未配置 → 不触网直接省节。
+ * 实时读表 → 解析 → 当日命中区间行 → 周期口径（targetProgress，scope='period'）；无命中但有有效行
+ * → 本月口径降级（分子 = sales.month 当日自然月累计、分母 = 最近设定目标金额，scope='month'）；
+ * 表无有效行 → 省节。读取链任一失败 → { target: null, targetError }——省节不阻塞日报必达（S55）。
  */
-async function resolveTarget(db, { feishuCfg, salesCfg, day }) {
+async function resolveTarget(db, { feishuCfg, salesCfg, day, sales }) {
   const tableId = String(salesCfg.targetTableId || '').trim()
   if (!tableId || !salesCfg.baseToken) return { target: null }
   try {
     const rows = parseTargetRows(await feishu.bitableListRecords(feishuCfg, salesCfg.baseToken, tableId))
     const picked = pickTargetInterval(rows, day)
-    return { target: picked ? targetProgress(db, { day, target: picked }) : null }
+    if (picked) return { target: { scope: 'period', ...targetProgress(db, { day, target: picked }) } }
+    const latest = latestTarget(rows)
+    if (!latest) return { target: null }
+    return {
+      target: {
+        scope: 'month',
+        start: monthStartOf(day),
+        end: addDays(nextMonthStartOf(day), -1),
+        targetAmount: latest.amount,
+        doneAmount: sales.month.amount,
+        rate: sales.month.amount / latest.amount,
+      },
+    }
   } catch (e) {
     return { target: null, targetError: e.message }
   }
@@ -110,7 +137,7 @@ export async function dailySalesReport(db, { send, force = false, day = today() 
 
   const s = salesSummary(db, { day })
   const o = opsSummary(db, { day }) // S81：运营动作与对账（无日报数据时 rows 为空，卡片自动省节）
-  const { target, targetError } = await resolveTarget(db, { feishuCfg, salesCfg, day }) // S83：无命中/失败省节
+  const { target, targetError } = await resolveTarget(db, { feishuCfg, salesCfg, day, sales: s }) // S83：无有效行/失败省节；周期外本月降级（v0.99.1）
   const cardPayload = buildSalesDailyCard({ day, sales: s, ops: o, target })
   const fallbackText = buildSalesReportText({ day, sales: s, ops: o, target })
   const reply = send || {
