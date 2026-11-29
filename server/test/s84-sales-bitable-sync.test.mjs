@@ -87,7 +87,7 @@ describe('S84-2/S84-3/S84-4 摄取（幂等/以位表为准/防回流）', () =>
     clear()
     const records = [
       row('recA'),
-      row('recB', { 订单编号: 'ORD_S84_B', 金额: 12800, 购买产品: '2026女商私董', 客户昵称: '吉莹' }),
+      row('recB', { 订单编号: '857000000000001', 金额: 12800, 购买产品: '2026女商私董', 客户昵称: '吉莹' }),
       row('recBlank', { 成交日期: null }), // 空白行
       row('recZero', { 金额: 0 }), // 金额≤0
       row('recPipe', { 源消息ID: 'om_pipe_9' }), // 管线行
@@ -108,7 +108,7 @@ describe('S84-2/S84-3/S84-4 摄取（幂等/以位表为准/防回流）', () =>
     expect(a.dealDay).toBe('2026-11-05')
     expect(a.payPlatform).toBe('微店')
     expect(a.selfOwned).toBe('是')
-    const b = rows.find((x) => x.orderNo === 'ORD_S84_B')
+    const b = rows.find((x) => x.orderNo === '857000000000001')
     expect(b.messageId).toBe('bt_recB')
     expect(b.amount).toBe(12800)
 
@@ -131,12 +131,36 @@ describe('S84-2/S84-3/S84-4 摄取（幂等/以位表为准/防回流）', () =>
     expect(a.amount).toBe(980)
   })
 
+  it('S84-2c: 订单编号归一（v0.99.3 线上实证误杀修复）——非纯数字 ≥6 位数字才作订单键；同垃圾字样两行都入库', async () => {
+    clear()
+    // 线上实证:位表「订单编号」栏常填平台字样(支付宝/对公转账/润宇老师财务),按原值查重会把同字样
+    // 的不同成交全误判为重复(含 ¥47,001 一笔)。归一:剥非数字后 ≥6 位才作订单键,否则置空。
+    const records = [
+      row('recPay1', { 订单编号: '支付宝', 客户昵称: '吴亚曈', 成交日期: Date.parse('2026-11-01T00:00:00+08:00'), 金额: 300 }),
+      row('recPay2', { 订单编号: '支付宝', 客户昵称: '裴落落', 成交日期: Date.parse('2026-11-02T00:00:00+08:00'), 金额: 300 }),
+      row('recColon', { 订单编号: ':857612031768604', 客户昵称: '有冒号', 成交日期: Date.parse('2026-11-03T00:00:00+08:00'), 金额: 1299 }),
+      row('recGarbage', { 订单编号: '润宇老师财务', 客户昵称: '璐璐', 成交日期: Date.parse('2026-10-11T00:00:00+08:00'), 金额: 5980 }),
+    ]
+    const r = await ingestBitableDeals(ctx.db, { records })
+    expect(r.dupSkipped).toBe(0) // 不再被垃圾订单字样误杀
+    expect(r.inserted).toBe(4)
+    const rows = listSalesRecords(ctx.db, {})
+    const colon = rows.find((x) => x.customerNick === '有冒号')
+    expect(colon.orderNo).toBe('857612031768604') // 剥冒号后保留真订单号
+    for (const nick of ['吴亚曈', '裴落落', '璐璐']) {
+      expect(rows.find((x) => x.customerNick === nick).orderNo).toBe('') // 平台字样不作订单键
+    }
+    // parse 层:数字订单保留;杂音剥净不足 6 位 → 空
+    expect(parseBitableDealRow(row('r9', { 订单编号: '856933389853563' }).fields).orderNo).toBe('856933389853563')
+    expect(parseBitableDealRow(row('r10', { 订单编号: '微博下单365' }).fields).orderNo).toBe('')
+  })
+
   it('S84-2b: 订单号撞既有管线行 → dupSkipped 不落行（组合键兜底同样防重）', async () => {
     clear()
     const ts = (d) => Date.parse(`${d}T00:00:00+08:00`)
-    insertSalesRecord(ctx.db, { messageId: 'om_bot1', orderNo: 'ORD_BOT_1', dealDay: '2026-11-20', dealTs: ts('2026-11-20'), amount: 365, product: '365连麦', customerNick: '老客户' })
+    insertSalesRecord(ctx.db, { messageId: 'om_bot1', orderNo: '857000000000002', dealDay: '2026-11-20', dealTs: ts('2026-11-20'), amount: 365, product: '365连麦', customerNick: '老客户' })
     // 订单号撞
-    let r = await ingestBitableDeals(ctx.db, { records: [row('recDup1', { 订单编号: 'ORD_BOT_1' })] })
+    let r = await ingestBitableDeals(ctx.db, { records: [row('recDup1', { 订单编号: '857000000000002' })] })
     expect(r.dupSkipped).toBe(1)
     expect(r.inserted).toBe(0)
     // 无订单号：客户+日+金额组合撞（findSalesDuplicate v0.95.3 对全量记录生效）
