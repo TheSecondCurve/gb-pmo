@@ -17,6 +17,7 @@ import { listPushes } from '../brain/push.js' // S46 通知收件箱
 import { llmUsage } from '../engine/llmUsage.js' // S47 LLM 用量
 import { myTasksBoard } from '../engine/statusBoard.js' // S66 我的任务工作台
 import * as dailyBoard from '../engine/dailyBoard.js' // S69 常态项目周视图/每日打卡
+import * as externalUsers from '../engine/externalUsers.js' // S82 项目级外部用户与邀请码
 
 export function registerApiRoutes(app) {
   const db = app.db
@@ -226,6 +227,26 @@ export function registerApiRoutes(app) {
       })
     )
   })
+
+  // —— S82（v0.97，K85）：项目级外部用户与邀请码——名单登录可读（D1 全员透明）；
+  //    写（发码 / 停用码 / 改称呼 / 吊销）仅项目牵头人或管理员（engine 内判定，403/404/400 中文可直出） ——
+  app.get('/api/v1/projects/:id/external-users', async (req) =>
+    ({ externalUsers: externalUsers.listExternalUsers(db, Number(req.params.id)) }))
+
+  app.get('/api/v1/projects/:id/external-users/invites', async (req) =>
+    ({ invites: externalUsers.listInvites(db, Number(req.params.id), req.member) }))
+
+  app.post('/api/v1/projects/:id/external-users/invites', async (req, reply) =>
+    reply.status(201).send({ invite: externalUsers.issueInvite(db, Number(req.params.id), req.body || {}, req.member) }))
+
+  app.delete('/api/v1/projects/:id/external-users/invites/:inviteId', async (req) =>
+    externalUsers.revokeInvite(db, Number(req.params.id), Number(req.params.inviteId), req.member))
+
+  app.patch('/api/v1/projects/:id/external-users/:userId', async (req) =>
+    ({ externalUser: externalUsers.renameExternalUser(db, Number(req.params.id), Number(req.params.userId), req.body || {}, req.member) }))
+
+  app.delete('/api/v1/projects/:id/external-users/:userId', async (req) =>
+    ({ externalUser: externalUsers.revokeExternalUser(db, Number(req.params.id), Number(req.params.userId), req.member) }))
 
   // —— 任务 / 里程碑 / 依赖 / 渠道 ——
 

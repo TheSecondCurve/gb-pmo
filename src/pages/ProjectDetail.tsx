@@ -11,7 +11,7 @@ import { TASK_ROW_CLS, taskVisual } from '../progress'
 import {
   EVENT_PINNED_COLS, EVENT_STATUS_LABEL, EVENT_TYPE_LABEL, MILESTONE_STATUS_LABEL, MILESTONE_STATUS_TONE,
   PRIORITY_LABEL, PROJECT_STATUS_LABEL, TASK_STATUS_LABEL, TASK_STATUS_TONE,
-  type Cadence, type ChannelRow, type EventRow, type InitAssignmentRow, type Member, type ProjectDetail, type TaskRecordRow, type TaskRefRow, type WikiArchiveRun, type WikiBinding,
+  type Cadence, type ChannelRow, type EventRow, type ExternalInviteRow, type ExternalUserRow, type InitAssignmentRow, type Member, type ProjectDetail, type TaskRecordRow, type TaskRefRow, type WikiArchiveRun, type WikiBinding,
 } from '../types'
 
 /** S63（v0.68）：汇总归档运行阶段中文标签（wiki_archive_runs.stage）；S65：files=归档附件中。 */
@@ -33,14 +33,21 @@ export default function ProjectDetail({ id }: { id: number }) {
   const [wiki, setWiki] = useState<WikiBinding | null>(null) // S61 知识库绑定
   const [bindingWiki, setBindingWiki] = useState(false)
   const [archiveRun, setArchiveRun] = useState<WikiArchiveRun | null>(null) // S63 汇总归档台账
+  const [externalUsers, setExternalUsers] = useState<ExternalUserRow[]>([]) // S82 项目外部用户名单（登录可读）
+  const [externalInvites, setExternalInvites] = useState<ExternalInviteRow[]>([]) // S82 未用邀请码（仅牵头人/管理员可读，其余当空）
+  const [inviting, setInviting] = useState(false)
   const [hiddenEventTypes, setHiddenEventTypes] = useState<string[]>([]) // S4-8 其他栏筛选：被隐藏的类型（默认空=全显）
   const newRowTitleRef = useRef<HTMLInputElement>(null) // S2-6：新增行标题框——头部「在下方添加」聚焦锚点
 
   const refresh = useCallback(async () => {
-    const [d, e, m, c, w, wa] = await Promise.all([
+    const [d, e, m, c, w, wa, eu, ei] = await Promise.all([
       api.project(id), api.projectEvents(id), api.members(), api.channels(), api.projectWiki(id), api.wikiArchive(id),
+      // S82：名单失败不拖垮详情页；邀请码列表仅牵头人/管理员可读（其余 403 当空）
+      api.externalUsers(id).catch(() => ({ externalUsers: [] as ExternalUserRow[] })),
+      api.externalInvites(id).catch(() => ({ invites: [] as ExternalInviteRow[] })),
     ])
     setP(d); setEvents(e.events); setMembers(m.members); setChannels(c.channels.filter((ch) => ch.projectId === id)); setWiki(w.wiki); setArchiveRun(wa.run)
+    setExternalUsers(eu.externalUsers ?? []); setExternalInvites(ei.invites ?? [])
   }, [id])
   useEffect(() => { void refresh() }, [refresh])
 
@@ -377,6 +384,41 @@ export default function ProjectDetail({ id }: { id: number }) {
             </div>
           ) : <Empty hint="未绑定知识库页面——绑定后在群里说「记一下…」即可写入" />}
         </Card>
+
+        {/* S82（v0.97 K85）：项目外部用户——不在成员表里的协作者经邀请码绑定到本项目，可在本群打卡 / 报进展；
+            名单登录可读，生成邀请码 / 改称呼 / 吊销 / 停用码仅牵头人 / 管理员 */}
+        <Card title={`外部用户（${externalUsers.filter((u) => u.status === 'active').length}）`} actions={canManageChannels ? <Btn small onClick={() => setInviting(true)}>生成邀请码</Btn> : undefined}>
+          {externalUsers.length === 0 && externalInvites.length === 0 ? <Empty hint="暂无外部用户——生成邀请码发给不在成员表里的协作者，对方向机器人 /join 后即可在本群打卡" /> : (
+            <ul className="space-y-1 text-[13px]" data-testid="external-user-list">
+              {externalUsers.map((u) => (
+                <li key={u.id} className="flex items-center justify-between gap-2 border-b border-[var(--color-line)] py-1 last:border-0" data-testid="external-user-row">
+                  <span className="flex min-w-0 items-center gap-1" title={`${u.platform === 'feishu' ? '飞书' : '企微'} · ${u.openId}`}>
+                    <Badge tone="info">{u.platform === 'feishu' ? '飞书' : '企微'}</Badge>
+                    {canManageChannels && u.status === 'active' ? (
+                      <InlineText value={u.name} placeholder="称呼" onSubmit={async (v) => { await api.renameExternalUser(id, u.id, { name: v }); toast('称呼已更新'); await refresh() }} />
+                    ) : <span className="truncate">{u.name}</span>}
+                  </span>
+                  <span className="flex shrink-0 items-center gap-2">
+                    <Badge tone={u.status === 'active' ? 'ok' : 'muted'}>{u.status === 'active' ? '有效' : '已吊销'}</Badge>
+                    <span className="num text-[11px] text-[var(--color-ink-soft)]" title="加入时间">{fmtDateTime(u.boundAt)}</span>
+                    {canManageChannels && u.status === 'active' && (
+                      <Btn small kind="ghost" onClick={async () => {
+                        if (!confirm(`吊销外部用户「${u.name}」？之后其群消息不再具名归档、打卡不再自动生效；历史记录保留。`)) return
+                        await api.revokeExternalUser(id, u.id); toast('已吊销'); await refresh()
+                      }}>吊销</Btn>
+                    )}
+                  </span>
+                </li>
+              ))}
+              {canManageChannels && externalInvites.map((inv) => (
+                <li key={inv.id} className="flex items-center justify-between gap-2 border-b border-[var(--color-line)] py-1 text-[12px] last:border-0" data-testid="external-invite-row">
+                  <span className="num">🔑 邀请码{inv.label ? `（${inv.label}）` : ''} · 已用 {inv.usedCount}/{inv.maxUses} · {fmtDateTime(inv.expiresAt)} 过期</span>
+                  <Btn small kind="ghost" onClick={async () => { await api.revokeExternalInvite(id, inv.id); toast('邀请码已停用'); await refresh() }}>停用</Btn>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
         </div>
       </section>
 
@@ -435,6 +477,7 @@ export default function ProjectDetail({ id }: { id: number }) {
       {closing && <CloseModal p={p} onClose={() => setClosing(false)} onDone={async (wikiMark) => { setClosing(false); toast(wikiMark ? `项目已结项归档 · ${wikiMark}` : '项目已结项归档'); await refresh() }} />}
       {cancelling && <CancelModal p={p} onClose={() => setCancelling(false)} onDone={async () => { setCancelling(false); toast('项目已取消归档'); await refresh() }} />}
       {binding && <BindChannelModal projectId={id} onClose={() => setBinding(false)} onDone={async () => { setBinding(false); toast('渠道已绑定'); await refresh() }} />}
+      {inviting && <ExternalInviteModal projectId={id} onClose={() => setInviting(false)} onIssued={refresh} />}
       {bindingWiki && <BindWikiModal projectId={id} onClose={() => setBindingWiki(false)} onDone={async () => { setBindingWiki(false); toast('知识库已绑定'); await refresh() }} />}
       {initAssigning && (
         <InitAssignModal projectId={id} projectInitExtra={p.initExtra ?? ''} members={activeMembers} onClose={() => setInitAssigning(false)} onDone={async () => { setInitAssigning(false); await refresh() }} />
@@ -1009,6 +1052,62 @@ function BindChannelModal({ projectId, onClose, onDone }: { projectId: number; o
         }}>绑定</Btn>
       </div>
       <div className="mt-2 text-[11px] text-[var(--color-ink-soft)]">专题渠道 1 群:1 项目；跨项目混聊的通用群请在配置台维护。</div>
+    </Modal>
+  )
+}
+
+/** S82（v0.97 K85）：生成项目邀请码——码只回显一次（库内只存 hash）、24 小时有效；
+ *  对方向机器人发 /join <码> [称呼] 即加入本项目，可在项目群打卡 / @机器人 登记进展。可用次数调大即群发自助加入。 */
+function ExternalInviteModal({ projectId, onClose, onIssued }: { projectId: number; onClose: () => void; onIssued: () => Promise<void> }) {
+  const { toast } = useStore()
+  const [label, setLabel] = useState('')
+  const [maxUses, setMaxUses] = useState(1)
+  const [invite, setInvite] = useState<ExternalInviteRow | null>(null)
+  const [err, setErr] = useState('')
+  const [busy, setBusy] = useState(false)
+  return (
+    <Modal title="生成邀请码（S82）" onClose={onClose}>
+      {invite?.code ? (
+        <div>
+          <div className="mb-3 rounded-md border border-[var(--color-line)] bg-[var(--color-panel)] p-3 text-center">
+            <div className="text-[11px] text-[var(--color-ink-soft)]">邀请码（只显示这一次，24 小时内有效）</div>
+            <div className="num mt-1 text-[26px] font-semibold tracking-[0.25em] text-[var(--color-brand)]" data-testid="external-invite-code">{invite.code}</div>
+            <div className="num mt-1 text-[11px] text-[var(--color-ink-soft)]">可用 {invite.maxUses - invite.usedCount} 次{invite.label ? ` · 备注：${invite.label}` : ''}</div>
+          </div>
+          <div className="mb-3 rounded-md bg-[var(--color-brand-soft)] p-2 text-[12px] leading-5">
+            让对方在飞书里向机器人发送：<span className="num">/join {invite.code} [称呼]</span>（私聊或在项目群里均可）。<br />
+            加入后即可在本项目群直接说「XX打卡」，或 @机器人 登记进展；发码范围即授权范围，请勿外传。
+          </div>
+          <div className="flex justify-end gap-2">
+            <Btn small onClick={async () => {
+              try { await navigator.clipboard.writeText(invite.code ?? ''); toast('邀请码已复制') } catch { toast('复制失败，请手动抄录', 'bad') }
+            }}>复制</Btn>
+            <Btn kind="primary" onClick={onClose}>完成</Btn>
+          </div>
+        </div>
+      ) : (
+        <div>
+          <Field label="备注名（可选；对方加入时未填称呼，就用它）"><input className={inputCls} maxLength={30} value={label} onChange={(e) => setLabel(e.target.value)} placeholder="如：王老师" /></Field>
+          <Field label="可用次数">
+            <select className={inputCls} value={maxUses} onChange={(e) => setMaxUses(Number(e.target.value))}>
+              {[1, 5, 10, 30, 100, 200].map((n) => <option key={n} value={n}>{n === 1 ? '1（单人）' : `${n}（群发自助加入，每人自带称呼）`}</option>)}
+            </select>
+          </Field>
+          {err && <div className="mb-3 rounded bg-red-50 px-2 py-1.5 text-[12px] text-[var(--color-bad)]">{err}</div>}
+          <div className="flex justify-end gap-2">
+            <Btn onClick={onClose}>取消</Btn>
+            <Btn kind="primary" disabled={busy} onClick={async () => {
+              setBusy(true)
+              try {
+                // 签发后弹窗不关（码只回显这一次）；名单侧刷新未用邀请码列表
+                const r = await api.issueExternalInvite(projectId, { label: label.trim() || undefined, maxUses })
+                setInvite(r.invite)
+                await onIssued()
+              } catch (e) { setErr((e as Error).message) } finally { setBusy(false) }
+            }}>生成</Btn>
+          </div>
+        </div>
+      )}
     </Modal>
   )
 }

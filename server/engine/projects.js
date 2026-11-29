@@ -493,6 +493,11 @@ export function deleteProjectHard(db, id, by) {
   db.transaction(() => {
     // events.target_task_id 引用 tasks——先删讨论面，再删任务面
     db.prepare('DELETE FROM project_events WHERE project_id = ?').run(id)
+    // S82（v0.97）：打卡行与外部用户连带清理——task_day_records.task_id 外键引用 tasks（常态项目有打卡即触发）、
+    // 其 operator_external_id 与 events.speaker_external_id 引用 external_users，均须先于被引用行删除
+    db.prepare('DELETE FROM task_day_records WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ?)').run(id)
+    db.prepare('DELETE FROM external_users WHERE project_id = ?').run(id)
+    db.prepare('DELETE FROM project_invites WHERE project_id = ?').run(id)
     db.prepare('DELETE FROM task_refs WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ?)').run(id)
     db.prepare('DELETE FROM task_records WHERE task_id IN (SELECT id FROM tasks WHERE project_id = ?)').run(id)
     db.prepare('DELETE FROM tasks WHERE project_id = ?').run(id)

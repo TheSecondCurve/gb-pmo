@@ -26,6 +26,8 @@ export const ENUMS = {
   milestoneStatus: { planned: '计划中', met: '已达成', missed: '已延误', cancelled: '已取消' },
   channelPlatform: { feishu: '飞书', wecom: '企业微信' },
   channelType: { dedicated: '专题渠道', general: '通用群' },
+  // S82（v0.97，K85）：项目级外部用户状态——active 有效 / revoked 已吊销（历史打卡与事件保留，持新码重新加入恢复原行）
+  externalUserStatus: { active: '有效', revoked: '已吊销' },
   eventNature: { record: '记录型', suggestion: '建议型' },
   eventType: {
     progress: '进展',

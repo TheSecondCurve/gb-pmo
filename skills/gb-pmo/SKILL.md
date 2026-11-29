@@ -202,6 +202,7 @@ client.sh action generate_person_digest '{}'
 | operation_key | TEXT |  |
 | target_candidates | TEXT |  |
 | decided_candidate | TEXT |  |
+| speaker_external_id | INTEGER |  |
 
 ### unrouted_messages
 
@@ -483,6 +484,7 @@ client.sh action generate_person_digest '{}'
 | operator_member_id | INTEGER |  |
 | source | TEXT | web | bot（打卡来源通道） |
 | updated_at | INTEGER |  |
+| operator_external_id | INTEGER |  |
 
 ### sales_records
 
@@ -574,6 +576,35 @@ client.sh action generate_person_digest '{}'
 | status | TEXT |  |
 | detail | TEXT |  |
 
+### external_users
+
+| 列 | 类型 | 说明 |
+|---|---|---|
+| id | INTEGER |  |
+| project_id | INTEGER |  |
+| platform | TEXT | feishu | wecom |
+| open_id | TEXT | 平台 open_id（服务端可信身份，不按昵称识别） |
+| name | TEXT | 称呼（加入时给的称呼 > 码备注 > 外部用户#id，牵头人可改） |
+| status | TEXT | active=有效 revoked=已吊销 |
+| bound_at | INTEGER | 最近一次加入时刻 |
+| revoked_at | INTEGER | 吊销时刻（NULL=未吊销或已重新加入） |
+| revoked_by | INTEGER | 吊销操作人 |
+| updated_at | INTEGER |  |
+
+### project_invites
+
+| 列 | 类型 | 说明 |
+|---|---|---|
+| id | INTEGER |  |
+| project_id | INTEGER |  |
+| token_hash | TEXT | 邀请码 sha256（归一化后），明文只在签发时回显一次 |
+| label | TEXT | 备注名（可空，加入时未给称呼则用作称呼） |
+| max_uses | INTEGER | 可用次数上限（1~200，大于 1 即群发自助加入） |
+| used_count | INTEGER | 已使用次数（每次成功加入 +1） |
+| expires_at | INTEGER | 过期时刻（签发后 24 小时） |
+| revoked_at | INTEGER | 停用时刻（NULL=有效） |
+| revoked_by | INTEGER | 停用操作人 |
+
 ## 枚举（值 ↔ 中文 label，双向对齐）
 
 - **memberRole**: admin=系统管理员、member=成员
@@ -591,6 +622,7 @@ client.sh action generate_person_digest '{}'
 - **milestoneStatus**: planned=计划中、met=已达成、missed=已延误、cancelled=已取消
 - **channelPlatform**: feishu=飞书、wecom=企业微信
 - **channelType**: dedicated=专题渠道、general=通用群
+- **externalUserStatus**: active=有效、revoked=已吊销
 - **eventNature**: record=记录型、suggestion=建议型
 - **eventType**: progress=进展、risk=风险、decision=决策、blocker=阻塞、finance=财务记录、schedule_change=排期变更、status_change=状态变更、suggestion=建议、owner_change=责任人变更、priority_change=优先级变更
 - **eventStatus**: pending=待确认、effective=已生效、rejected=已驳回、expired=已超时

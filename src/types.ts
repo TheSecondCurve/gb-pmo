@@ -57,9 +57,19 @@ export interface PushRow {
 export interface MilestoneRow { id: number; projectId: number; name: string; planDate?: string | null; actualDate?: string | null; status: string }
 export interface EventRow {
   id: number; projectId: number; businessTime: number; createdAt: number; nature: 'record' | 'suggestion'
-  eventType: string; summary: string; speakerLabel?: string | null; status: string
+  eventType: string; summary: string; speakerLabel?: string | null; speakerExternalId?: number | null; status: string
   targetTaskId?: number | null; targetField?: string | null; targetValue?: string | null
   generatedBy: string; sourcePlatform: string; confidence?: number | null
+}
+/** S82（v0.97 K85）：项目外部用户——不在成员表里的协作者，经邀请码绑定到单个项目（无登录/权限面）。 */
+export interface ExternalUserRow {
+  id: number; projectId: number; platform: 'feishu' | 'wecom'; openId: string; name: string
+  status: 'active' | 'revoked'; boundAt: number; revokedAt: number | null; createdAt: number; updatedAt: number
+}
+/** S82：项目邀请码元信息（不含码本身——码只在签发响应里回显一次）。 */
+export interface ExternalInviteRow {
+  id: number; projectId: number; label: string | null; maxUses: number; usedCount: number
+  expiresAt: number; createdAt: number; code?: string
 }
 export interface ChannelRow {
   id: number; platform: 'feishu' | 'wecom'; groupKey: string; name?: string | null
@@ -136,6 +146,7 @@ export interface DailyCell {
   status: 'pending' | 'done' | 'skip' // pending=未做（无记录行）
   note: string | null
   operatorMemberId: number | null; operatorName: string | null
+  operatorExternalId?: number | null // S82：外部操作人（与 operatorMemberId 互斥；operatorName 为其称呼）
   source: string | null // web | bot
   updatedAt: number | null
 }
