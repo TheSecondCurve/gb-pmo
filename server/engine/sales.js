@@ -3,7 +3,7 @@
 // routes 与 SKILL.md 不得另写销售 SQL）。
 
 import { camelizeRows } from '../db/index.mjs'
-import { today, monthStartOf } from '../db/time.js'
+import { today, monthStartOf, dayDiff, isCalendarDay } from '../db/time.js'
 
 /** 消息台账幂等插入：message_id 已存在返回 null（重放/刷屏零重复，S79-2），否则落行返回 id。 */
 export function recordSalesMessage(db, { messageId, chatId, speakerId = '', text = '', ts, status = 'noise', detail = '' }) {
@@ -120,6 +120,30 @@ export function salesSummary(db, { day = today() } = {}) {
     byAssistant,
     byProduct,
     pendingToday,
+  }
+}
+
+/**
+ * 目标进度（S83，v0.98，K86）：当日命中目标区间时的进度口径。
+ * target = { start, end, amount }（北京日串，来自「成交目标设定表」实时读——位表为目标设定真相源，
+ * 区间内成交额仍以 sales_records 为准，K79 口径延续）。
+ * 区间累计 = deal_day ∈ [start, day] 金额合计（区间外前后记录不计入）；完成率可超 100%；
+ * 剩余天数 = 截止 − 当日 + 1（含今日）。无效目标 / 当日不在区间 → null（播报侧整节省略）。
+ */
+export function targetProgress(db, { day = today(), target } = {}) {
+  const amount = Number(target?.amount)
+  if (!target || !isCalendarDay(target.start) || !isCalendarDay(target.end) || !(amount > 0)) return null
+  if (target.start > day || day > target.end) return null
+  const doneAmount = db.prepare(
+    'SELECT COALESCE(SUM(amount), 0) AS amount FROM sales_records WHERE deal_day >= ? AND deal_day <= ?'
+  ).get(target.start, day).amount
+  return {
+    start: target.start,
+    end: target.end,
+    targetAmount: amount,
+    doneAmount,
+    rate: doneAmount / amount,
+    daysLeft: dayDiff(day, target.end) + 1,
   }
 }
 
