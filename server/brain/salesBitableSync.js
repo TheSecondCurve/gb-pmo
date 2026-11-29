@@ -9,8 +9,18 @@ import { today } from '../db/time.js'
 import { normalizeProduct, normalizeAssistant, normalizePayPlatform, normalizeYesNo } from '../engine/salesParser.js'
 import { bitableListRecords } from './connectors/feishu.js'
 
+/**
+ * 订单编号归一（v0.99.3 线上实证误杀修复）：位表「订单编号」栏常填平台字样（支付宝/对公转账/润宇老师财务）
+ * 或带修饰符（:857612031768604），按原值查重会把同字样的不同成交全误判重复。剥出数字 ≥6 位才作订单键，
+ * 否则置空（不猜；订单号是强业务键，宁缺勿错）。存量垃圾键由 update 路径按位表值自动收敛。
+ */
+const sanitizeOrderNo = (v) => {
+  const digits = String(v ?? '').replace(/\D/g, '')
+  return digits.length >= 6 ? digits : ''
+}
+
 const FIELD_MAP = [
-  ['订单编号', 'orderNo', (v) => String(v ?? '').trim()],
+  ['订单编号', 'orderNo', sanitizeOrderNo],
   ['购买产品', 'product', (v) => normalizeProduct(String(v ?? '').trim())],
   ['成交小助手', 'assistant', (v) => normalizeAssistant(String(v ?? '').trim())],
   ['客户昵称', 'customerNick', (v) => String(v ?? '').trim()],
