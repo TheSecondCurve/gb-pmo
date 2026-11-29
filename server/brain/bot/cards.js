@@ -276,8 +276,9 @@ const salesMoney = (n) => `¥${Number(n).toLocaleString('zh-CN', { maximumFracti
 
 /**
  * S79-5/S81-5/S83 销售每日汇总卡（三节+可选目标行）：①成交（今日/本月+产品明细）②运营动作（S81 各账号
- * 过程指标，空值「-」占位）③对账（日报金额 vs 报单实收，仅差异有行）；当日命中目标区间（S83）时
- * 在今日/本月后附「🎯 目标进度」行，无命中/读取失败不渲染。绿色 header。
+ * 过程指标，空值「-」占位）③对账（日报金额 vs 报单实收，仅差异有行）；今日/本月后可附「🎯 目标进度」行
+ * （S83 两形态：周期口径=区间累计+剩余天数，本月口径=本月累计无剩余，v0.99.1）；表无有效行/读取失败不渲染。
+ * 绿色 header。
  * 输入 = { day, sales: salesSummary 返回体, ops: opsSummary 返回体, target: targetProgress 返回体? }；纯函数不感知 HTTP。
  * 投递层降级链（卡片失败→纯文本补发）在 brain/salesReport.js（K41/S55 同款）。
  */
@@ -287,7 +288,9 @@ export function buildSalesDailyCard({ day, sales, ops, target }) {
     md(`本月累计 **${sales.month.count}** 单，**${salesMoney(sales.month.amount)}**`),
   ]
   if (target) {
-    elements.push(md(`🎯 **目标进度**（${target.start} ~ ${target.end}）：区间累计 ${salesMoney(target.doneAmount)} / ${salesMoney(target.targetAmount)}，完成率 ${(target.rate * 100).toFixed(1)}%，剩余 ${target.daysLeft} 天`))
+    elements.push(md(target.scope === 'month'
+      ? `🎯 **目标进度**（本月）：本月累计 ${salesMoney(target.doneAmount)} / ${salesMoney(target.targetAmount)}，完成率 ${(target.rate * 100).toFixed(1)}%`
+      : `🎯 **目标进度**（${target.start} ~ ${target.end}）：区间累计 ${salesMoney(target.doneAmount)} / ${salesMoney(target.targetAmount)}，完成率 ${(target.rate * 100).toFixed(1)}%，剩余 ${target.daysLeft} 天`))
   }
   if (sales.byProduct && sales.byProduct.length) {
     elements.push({ tag: 'hr' })
