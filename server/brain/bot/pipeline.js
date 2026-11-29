@@ -10,6 +10,7 @@ import { updateMember } from '../../engine/members.js'
 import { bjDayStartMs } from '../../db/time.js'
 import { morningReport } from '../../engine/morning.js'
 import { tasksInventory } from '../../engine/tasks.js'
+import { consumeInvite, INVITE_CODE_LEN } from '../../engine/externalUsers.js' // S82：/join 外部用户邀请码
 import { myWork, weekAhead, riskBoard } from '../../engine/statusBoard.js' // S53
 import { runAgentLoop } from './agent.js'
 import { runQueryTool, runMetricTool, runWriteTool, runBriefTool, runRecentChatTool, runMinutesTool, runQuickCreate } from './tools.js'
@@ -35,7 +36,15 @@ const HELP_WEB = `我是项目大脑 AI 助手，直接用自然语言使唤我�
 · 记忆：我记得本会话最近的对话，发 /new 立刻清空重新开始（也可左侧新建会话）
 · 命令：/new（别名 /clear，开新话题，清空上下文）、/morning、/tasks、/my、/week、/risk、/help`
 
-export function helpText(surface) {
+// S82（v0.97，K85）：外部用户专属帮助——白名单能力（打卡 / 登记进展 / 加入其他项目），不出现成员命令
+const HELP_EXTERNAL = `我是项目大脑机器人。你是本项目的**外部用户**，可以用：
+· 打卡：直接在群里说「看资讯打卡」「今天跳过 XX」（不用@我，我会自动记）；或 @我 说「XX打卡」「#12 完成」「今天 XX 跳过」（一条消息多项可一起说）
+· 登记进展：@我 说「登记进展：今天的素材已入库」「登记风险：…」（直接生效，记在你名下）
+· 加入其他项目：发 /join <邀请码> [称呼]（向该项目牵头人索取，24 小时内有效）
+改任务状态、排期、建任务、查询其他项目或成员信息等操作仅项目成员可用。`
+
+export function helpText(surface, { external = false } = {}) {
+  if (external) return HELP_EXTERNAL // S82：外部用户只列其可用能力（不含成员命令）
   return surface === 'web' ? HELP_WEB : HELP_IM
 }
 
@@ -80,6 +89,37 @@ async function slashBind(db, env, reply) {
   }
   const hint = consumed.reason === 'conflict' ? '（该飞书账号似乎已绑定其他成员，请联系管理员处理）' : ''
   return reply(`绑定码无效或已过期${hint}。请在系统 web 端登录后重新生成（10 分钟内有效），再私聊我发送 /bind <绑定码>。`, { intent: 'bind', result: 'guidance' })
+}
+
+// S82（v0.97，K85）：外部用户邀请码加入——/join <邀请码> [称呼]（私聊与群内均可；零 LLM；码只存 hash、24 小时有效、
+// 次数有限）。成员账号不参与（成员走 /bind）；判定与落库在 engine/externalUsers.consumeInvite，此处只管回执。
+async function slashJoin(db, env, reply) {
+  if (env.member) {
+    return reply(`你已是系统成员「${env.member.name}」，无需加入——外部用户邀请码面向不在成员表里的协作者。`, { memberId: env.member.id, intent: 'join', result: 'replied' })
+  }
+  // 码可被手打成「abcd efgh」（连字符打成空格）：从前向后拼接 token 直到码位凑满，其余 token 作为称呼
+  const tokens = env.args.trim().split(/\s+/).filter(Boolean)
+  let rawCode = ''
+  let i = 0
+  while (i < tokens.length && rawCode.replace(/-/g, '').length < INVITE_CODE_LEN) rawCode += tokens[i++]
+  const consumed = consumeInvite(db, rawCode, {
+    platform: env.platform, openId: env.senderOpenId, name: tokens.slice(i).join(' '), via: env.chatType, chatId: env.chatId,
+  })
+  const project = consumed.project
+  if (consumed.ok) {
+    return reply(
+      `已加入项目「${project.name}」✓ 你的称呼：${consumed.externalUser.name}。\n现在可以直接在项目「${project.name}」的群里说「XX打卡」（不用@我），或 @我 说「XX打卡 / 今天跳过 XX」；说「登记进展：…」可记录进展。发 /help 看你能做什么。`,
+      { intent: 'join', result: 'bound' },
+    )
+  }
+  if (consumed.reason === 'already') {
+    return reply(`你已是项目「${project.name}」的外部用户（称呼：${consumed.externalUser.name}），无需重复加入。`, { intent: 'join', result: 'bound' })
+  }
+  if (consumed.reason === 'member') return reply('你已是系统成员，无需加入。', { intent: 'join', result: 'replied' })
+  if (consumed.reason === 'closed') {
+    return reply(`项目「${project?.name ?? ''}」已结项或取消，邀请码失效。`, { intent: 'join', result: 'guidance' })
+  }
+  return reply('邀请码无效、已过期或已被停用，请向项目牵头人重新索取。', { intent: 'join', result: 'guidance' })
 }
 
 async function slashNew(db, env, reply) {
@@ -180,6 +220,7 @@ async function slashInit(db, env, reply) {
 
 const SLASH_COMMANDS = {
   '/bind': { surfaces: ['im'], run: slashBind },
+  '/join': { surfaces: ['im'], aliases: ['/加入'], run: slashJoin }, // S82 外部用户邀请码加入（成员 /bind 之外的平行通道）
   '/new': { surfaces: ['im', 'web'], aliases: ['/clear'], run: slashNew },
   '/init': { surfaces: ['im'], aliases: ['/立项', '/快速立项'], run: slashInit }, // S70 快速立项
   '/morning': { surfaces: ['im', 'web'], aliases: ['/晨报', '/today'], run: slashMorning },
@@ -189,7 +230,7 @@ const SLASH_COMMANDS = {
   '/risk': { surfaces: ['im', 'web'], aliases: ['/风险'], run: slashRisk }, // S53
   '/help': {
     surfaces: ['im', 'web'],
-    run: (db, env, reply) => reply(helpText(env.surface), { memberId: env.member?.id, intent: 'help', result: 'replied' }),
+    run: (db, env, reply) => reply(helpText(env.surface, { external: Boolean(env.external || env.externalBound) }), { memberId: env.member?.id, intent: 'help', result: 'replied' }),
   },
 }
 
@@ -198,11 +239,16 @@ export async function runSlash(db, env, reply) {
   const parts = env.text.split(/\s+/)
   const cmd = parts[0].toLowerCase()
   const entry = Object.entries(SLASH_COMMANDS).find(([name, spec]) => name === cmd || spec.aliases?.includes(cmd))
+  const externalView = { external: Boolean(env.external || env.externalBound) }
   if (entry && !entry[1].surfaces.includes(env.surface)) {
-    return reply(`命令 ${cmd} 在本入口不可用。${helpText(env.surface)}`, { memberId: env.member?.id, intent: 'help', result: 'replied' })
+    return reply(`命令 ${cmd} 在本入口不可用。${helpText(env.surface, externalView)}`, { memberId: env.member?.id, intent: 'help', result: 'replied' })
   }
   if (!entry) {
-    return reply(`不认识的命令 ${cmd}。${helpText(env.surface)}`, { memberId: env.member?.id, intent: 'help', result: 'replied' })
+    return reply(`不认识的命令 ${cmd}。${helpText(env.surface, externalView)}`, { memberId: env.member?.id, intent: 'help', result: 'replied' })
+  }
+  // S82：项目外部用户只开放 /join 与 /help——成员斜杠（/my /morning /init …）不进其处理器（否则会回成员绑定引导）
+  if (env.external && !env.member && entry[0] !== '/join' && entry[0] !== '/help') {
+    return reply(`外部用户仅支持打卡与登记进展（自然语言 @我 即可），命令 ${cmd} 不可用。发 /help 看你能做什么。`, { intent: cmd, result: 'refused_permission' })
   }
   return entry[1].run(db, { ...env, args: parts.slice(1).join(' ') }, reply)
 }
@@ -214,6 +260,13 @@ export function countDailyCommands(db, memberId, surface, { now = Date.now() } =
   return db.prepare(
     `SELECT COUNT(*) AS n FROM bot_commands WHERE member_id = ? AND kind = 'command' AND created_at >= ? ${scope}`
   ).get(memberId, bjDayStartMs(now)).n
+}
+
+/** S82：外部用户每日限额——无 member_id，按平台账号（sender_open_id）计 IM 面，限额与成员同值。 */
+export function countDailyExternalCommands(db, platform, openId, { now = Date.now() } = {}) {
+  return db.prepare(
+    `SELECT COUNT(*) AS n FROM bot_commands WHERE platform = ? AND sender_open_id = ? AND kind = 'command' AND created_at >= ?`
+  ).get(platform, openId, bjDayStartMs(now)).n
 }
 
 export function quotaLimit(db, surface) {
@@ -228,8 +281,35 @@ const noLlmText = (surface) => surface === 'web'
 
 // —— 工具执行器（读自由写收敛；两入口共用，此前在两个编排层逐字重复） ——
 
+// S82（v0.97，K85）：外部用户工具白名单（代码层，不依赖提示词）——读仅 inventory（定域到绑定项目），
+// 写仅 checkin_task / record_event（tools.runWriteTool 二次把守 + 项目强制定域）；其余读工具一律回「不可用」说明，
+// 其余写类型返回 refused 回执（不执行）。模型被诱导输出这些动作也不会产生任何副作用。
+const EXTERNAL_DENIED_READ = '外部用户不可用该动作：你只能查看本项目任务清单（inventory）、打卡（checkin_task）与登记进展（record_event）。请如实告知用户该操作仅项目成员可用。'
+const EXTERNAL_WRITE_KINDS = new Set(['checkin_task', 'record_event'])
+
 export function makeExecTool(db, env, { llm, sqlLog = [], fetchChat, push, botSecret } = {}) {
   return async (parsed) => {
+    if (env.external && !env.member) {
+      if (parsed.action === 'inventory') {
+        try {
+          return tasksInventory(db, { projectId: env.external.projectId }).text.slice(0, 4000)
+        } catch (e) {
+          return `任务盘点失败：${e.message}`
+        }
+      }
+      if (parsed.action === 'query' || parsed.action === 'metric' || parsed.action === 'brief' || parsed.action === 'morning' || parsed.action === 'recent_chat' || parsed.action === 'minutes') {
+        return EXTERNAL_DENIED_READ
+      }
+      if (parsed.action === 'write') {
+        if (!EXTERNAL_WRITE_KINDS.has(parsed.kind)) {
+          return { type: 'refused', text: '外部用户仅支持打卡与登记进展，该操作不可用（仅项目成员可用）。', result: 'refused_permission' }
+        }
+        return runWriteTool(db, { kind: parsed.kind, payload: parsed.payload }, {
+          member: null, external: env.external, evt: env.evt, sourcePlatform: env.platform,
+        })
+      }
+      return '未知动作'
+    }
     if (parsed.action === 'query') {
       try {
         const r = runQueryTool(db, parsed.sql)
@@ -310,16 +390,19 @@ export async function runConversation(db, env, opts = {}) {
   // ① 斜杠命令：确定性文法，零 LLM 成本（限额与 LLM 未配置不影响）
   if (env.text.startsWith('/')) return await runSlash(db, env, opts.reply)
 
-  // ② 每日限额（北京日，各面只计自己）
+  // ② 每日限额（北京日，各面只计自己）；S82：外部用户无 member_id，按平台账号计、限额与成员同值
   const limit = quotaLimit(db, env.surface)
-  const used = countDailyCommands(db, env.member.id, env.surface)
+  const actor = env.member ? { memberId: env.member.id } : {}
+  const used = env.member
+    ? countDailyCommands(db, env.member.id, env.surface)
+    : countDailyExternalCommands(db, env.platform, env.senderOpenId)
   if (used > limit) {
-    return await opts.reply(`今天的指令额度（${limit} 条）已用完，明天再来找我吧。`, { memberId: env.member.id, intent: 'gate', result: 'refused_quota' })
+    return await opts.reply(`今天的指令额度（${limit} 条）已用完，明天再来找我吧。`, { ...actor, intent: 'gate', result: 'refused_quota' })
   }
 
   // ③ LLM 解析（未配置降级指引，斜杠命令已在上一步先行可用）；S47：对话面用途记账 purpose=chat
   const llm = getLlm(db, opts.llm, { purpose: 'chat' })
-  if (!llm) return await opts.reply(noLlmText(env.surface), { memberId: env.member.id, intent: 'gate', result: 'no_llm' })
+  if (!llm) return await opts.reply(noLlmText(env.surface), { ...actor, intent: 'gate', result: 'no_llm' })
 
   // ③b S20-19 慢路径开始：适配器回调（飞书私聊发「正在处理」占位）——毫秒级出口（斜杠/限额/未配置）
   //     都不会走到这里；回调抛错吞掉，不阻塞主链路（占位是纯投递层 UX）
@@ -339,11 +422,11 @@ export async function runConversation(db, env, opts = {}) {
   const detail = { turns: out.turns, queries: out.queries, sql: sqlLog, history: (opts.history ?? []).length, ...(opts.detailExtra ?? {}) }
 
   if (out.kind === 'reply') {
-    return await opts.reply(out.text || '（空回复）', { memberId: env.member.id, intent: 'reply', result: out.result, llmCalls: out.turns, detail })
+    return await opts.reply(out.text || '（空回复）', { ...actor, intent: 'reply', result: out.result, llmCalls: out.turns, detail })
   }
   const w = out.writeResult
   if (w?.type === 'card') return { type: 'card', writeResult: w, llmCalls: out.turns, detail }
   return await opts.reply(w?.text || '操作完成。', {
-    memberId: env.member.id, intent: `write:${w?.type ?? '?'}`, result: w?.result || 'replied', llmCalls: out.turns, detail, writeKind: w?.type,
+    ...actor, intent: `write:${w?.type ?? '?'}`, result: w?.result || 'replied', llmCalls: out.turns, detail, writeKind: w?.type,
   })
 }

@@ -233,7 +233,7 @@ describe('S75 常态任务周期四档', () => {
     ins.run('周一三五任务', '1,3,5')
     ins.run('空星期任务', null)
 
-    expect(migrate(raw)).toBe(6) // + 0043（v0.95 运营域三表 + sales_messages 重建扩枚举）
+    expect(migrate(raw)).toBe(7) // + 0043（v0.95 运营域三表 + sales_messages 重建扩枚举）+ 0044（v0.97 外部用户两表 + 归因两列，S82）
     const rows = raw.prepare(`SELECT title, cadence FROM tasks ORDER BY id`).all()
     expect(JSON.parse(rows[0].cadence)).toEqual({ type: 'daily' })
     expect(JSON.parse(rows[1].cadence)).toEqual({ type: 'weekly', weekdays: [1, 3, 5] })

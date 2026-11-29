@@ -7,6 +7,7 @@
 import { camelizeRows, camelizeRow } from '../db/index.mjs'
 import { getSetting } from '../engine/settings.js'
 import { markPushedTo } from '../engine/events.js'
+import { findExternalUser } from '../engine/externalUsers.js' // S82：非成员按「平台 id × 项目」解析外部身份
 import { getLlm, parseJsonLoose } from './llm.js'
 import { persistExtractionEvents } from './extractionUpdates.js'
 import { routeMessage } from './routing.js'
@@ -150,6 +151,8 @@ function chunkBatches(items) {
  * 消息批量入库（测试直调；连接器喂数据的统一通道）。
  * 流程：机器人去重 → 噪音预过滤 → 身份映射 →（通用群）逐条分拣 → 按项目归组分批抽取 → 事件写入。
  * S20-10：机器人已处理/已回复的消息（bot_commands 有 message_id）跳过，防同一消息双入库。
+ * S82（v0.97，K85）：身份映射两级——成员（mapSpeaker）未命中时按「平台 id × 项目」解析外部用户：
+ * 专题渠道项目已定、映射时即解析；通用群路由到项目后再解析。外部身份只在绑定项目内有效。
  */
 export async function ingestMessages(db, channel, messages, { llm: llmOverride, send } = {}) {
   const stats = { events: 0, suggestions: 0, autoApplied: 0, duplicates: 0, unrouted: 0, unknownSpeakers: 0, botProcessed: 0, noiseSkipped: 0, bufferSkipped: 0, taskRecords: 0, progressEvents: [] } // S60：progressEvents 供周期尾部播报聚合
@@ -161,6 +164,16 @@ export async function ingestMessages(db, channel, messages, { llm: llmOverride, 
   )
   // S52：API 对账重拉到缓冲已消费的消息 → 跳过（零 LLM 零重复事件）
   const bufferSeen = db.prepare('SELECT 1 FROM im_buffer WHERE message_id = ? AND consumed_at IS NOT NULL')
+
+  // S82：外部身份解析（项目已定时）——命中则消息带 speakerExternalId 与外部称呼
+  const attachExternal = (item, projectId) => {
+    if (item.speaker || item.external || !projectId) return
+    const external = findExternalUser(db, channel.platform, item.msg.speakerId, projectId)
+    if (!external) return
+    item.external = external
+    item.msg.speakerExternalId = external.id
+    item.msg.speakerName = external.name
+  }
 
   // ① 去重 + 噪音预过滤 + 身份映射
   const prepared = []
@@ -178,11 +191,16 @@ export async function ingestMessages(db, channel, messages, { llm: llmOverride, 
       continue
     }
     const speaker = mapSpeaker(db, channel.platform, msg.speakerId, msg.speakerLabel)
-    if (!speaker) stats.unknownSpeakers += 1
     // S78：引用原文并入正文（噪音判定已在上一步按原文本完成——纯应酬不因引用进 LLM）；
     // 分拣/未分拣池/批量抽取/原文快照统一看到并入后文本，事件归因仍归当前发言人（K50 不变）
     const quoteName = msg.quoteSpeakerId ? mapSpeaker(db, channel.platform, msg.quoteSpeakerId)?.name : null
-    prepared.push({ msg: { ...msg, text: composeQuotedText(msg.text, msg.quoteText, quoteName), speakerMemberId: speaker?.id ?? null, speakerName: speaker?.name || '未识别发言人' }, speaker })
+    const item = {
+      msg: { ...msg, text: composeQuotedText(msg.text, msg.quoteText, quoteName), speakerMemberId: speaker?.id ?? null, speakerExternalId: null, speakerName: speaker?.name || '未识别发言人' },
+      speaker,
+      external: null,
+    }
+    attachExternal(item, channel.channelType === 'dedicated' ? channel.projectId : null)
+    prepared.push(item)
   }
 
   // ② 通用群逐条分拣（不合并：跨消息判定会互相污染，K33）；专题渠道直接落定
@@ -200,9 +218,12 @@ export async function ingestMessages(db, channel, messages, { llm: llmOverride, 
         continue
       }
       projectId = routed.projectId
+      attachExternal(item, projectId) // S82：通用群路由到项目后才知项目——此时解析外部身份
     }
     if (projectId) settled.push({ ...item, projectId })
   }
+  // S82：未识别发言人数在定域后统计（外部用户已解析者不计；未入池/未路由者维持「未识别」）
+  stats.unknownSpeakers = prepared.filter((i) => !i.speaker && !i.external).length
 
   // ③ 按项目归组、分批抽取（S47：按用途记账，项目 id 随行）
   const byProject = new Map()
