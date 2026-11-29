@@ -82,8 +82,8 @@ describe('S83-1 目标行解析与位表读原语', () => {
     const seen = []
     const s = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', (u) => {
       seen.push(u)
-      if (!u.includes('page_token=')) return { code: 0, data: { items: undefined, records: [TARGET_RECORDS[0]], has_more: true, page_token: 'p2' } }
-      return { code: 0, data: { records: [TARGET_RECORDS[1]], has_more: false } }
+      if (!u.includes('page_token=')) return { code: 0, data: { items: [TARGET_RECORDS[0]], has_more: true, page_token: 'p2' } } // 真实形态:v1 list records 数组键为 items（v0.99.2 线上实证）
+      return { code: 0, data: { items: [TARGET_RECORDS[1]], has_more: false } }
     }]])
     try {
       const rows = await bitableListRecords({ appId: 'cli_s83', appSecret: 'sec_s83' }, BASE, TARGET_TABLE)
@@ -179,7 +179,7 @@ describe('S83-4 卡片与降级文本（同位置同口径；降级链不阻塞�
   it('S83-4: 端到端——播报实时读目标表，卡片含目标节', async () => {
     seed()
     setSetting(ctx.db, 'sales', { targetTableId: TARGET_TABLE })
-    const s = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', () => ({ code: 0, data: { records: TARGET_RECORDS, has_more: false } })]])
+    const s = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', () => ({ code: 0, data: { items: TARGET_RECORDS, has_more: false } })]])
     const cards = []; const texts = []
     try {
       const r = await dailySalesReport(ctx.db, { send: mk(cards, texts), force: true, day: D })
@@ -229,7 +229,7 @@ describe('S83-4 卡片与降级文本（同位置同口径；降级链不阻塞�
       { record_id: 'recOld', fields: { 目标开始日期: Date.parse('2026-01-01T00:00:00+08:00'), 目标截止日期: Date.parse('2026-06-30T00:00:00+08:00'), 目标金额: 100000 } },
       ...TARGET_RECORDS, // 最近设定（开始日最晚）= 11-13~12-31 ¥300,000
     ]
-    const s = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', () => ({ code: 0, data: { records, has_more: false } })]])
+    const s = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', () => ({ code: 0, data: { items: records, has_more: false } })]])
     const cards = []; const texts = []
     try {
       const r = await dailySalesReport(ctx.db, { send: mk(cards, texts), force: true, day: D2 })
@@ -249,7 +249,7 @@ describe('S83-4 卡片与降级文本（同位置同口径；降级链不阻塞�
     seed()
     setSetting(ctx.db, 'sales', { targetTableId: TARGET_TABLE })
     const blankOnly = TARGET_RECORDS.map((r) => ({ record_id: r.record_id, fields: {} }))
-    const s = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', () => ({ code: 0, data: { records: blankOnly, has_more: false } })]])
+    const s = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', () => ({ code: 0, data: { items: blankOnly, has_more: false } })]])
     const cards = []; const texts = []
     try {
       const r = await dailySalesReport(ctx.db, { send: mk(cards, texts), force: true, day: D })
