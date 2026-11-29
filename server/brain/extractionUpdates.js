@@ -202,6 +202,7 @@ function eventPayload(projectId, evt, selected, operationKey, candidates = []) {
     sourcePlatform: evt.sourcePlatform,
     sourceRef: source.id || null,
     speakerMemberId: source.speakerMemberId ?? null,
+    speakerExternalId: source.speakerExternalId ?? null, // S82：外部用户归因（与 speakerMemberId 互斥）
     speakerLabel: source.speakerName,
     confidence: evt.confidence ?? null,
     targetObject: selected?.targetObject || evt.targetObject || 'task',
@@ -221,6 +222,9 @@ function eventPayload(projectId, evt, selected, operationKey, candidates = []) {
  * 调用方降级普通 record 归档）。闸门对齐 K50 自动生效纪律：唯一命中、发言人已映射、归因明确、
  * confidence≥0.6（K64 修订 v0.93 放宽，原 0.85）、项目 active；已有当日记录（人工/机器人先打过）
  * 不覆盖——降级归档留痕。
+ * S82（v0.97，K85）：「发言人已映射」放宽为「已映射成员**或**已绑定外部用户」——外部身份由 ingestMessages 按
+ * 「平台 id × 项目」解析（findExternalUser 只返回 active，已吊销视同未识别）；操作人经 setDayStatus 的
+ * externalOperator 落 operator_external_id。其余闸门逐条不变。
  */
 function applyDayStatusCandidate(db, { projectId, projectName, channel, evt, source, stats }) {
   const resolved = resolveTarget(db, projectId, evt)
@@ -242,11 +246,13 @@ function applyDayStatusCandidate(db, { projectId, projectName, channel, evt, sou
   }
   const project = db.prepare('SELECT status FROM projects WHERE id = ?').get(projectId)
   const attributed = evt.sourceAttributed && Boolean(source.id)
-  const qualifies = Boolean(source.speakerMemberId) && attributed && Number(evt.confidence) >= DAY_STATUS_CONFIDENCE && project?.status === 'active'
+  const identified = Boolean(source.speakerMemberId) || Boolean(source.speakerExternalId) // 成员或外部用户
+  const qualifies = identified && attributed && Number(evt.confidence) >= DAY_STATUS_CONFIDENCE && project?.status === 'active'
   if (!qualifies) return 'downgrade'
   try {
-    const out = setDayStatus(db, { projectId, taskId: selected.targetTaskId, day, status }, source.speakerMemberId, {
+    const out = setDayStatus(db, { projectId, taskId: selected.targetTaskId, day, status }, source.speakerMemberId ?? null, {
       origin: 'bot', sourcePlatform: channel.platform, sourceRef: source.id, operationKey, businessTime: source.ts,
+      externalOperator: source.speakerExternalId ? { id: source.speakerExternalId } : null,
     })
     if (out.eventId) {
       stats.events += 1
@@ -291,7 +297,9 @@ export function persistExtractionEvents(db, { projectId, channel, extracted, sta
         }
         if (evt.targetTaskId) {
           try {
-            addTaskRecord(db, { taskId: evt.targetTaskId, content: evt.summary }, source.speakerMemberId)
+            // S82：外部发言人无成员列可归——名字并入更新记录正文（任务时间线展示「称呼：摘要」）
+            const content = source.speakerExternalId ? `${source.speakerName || '外部用户'}：${evt.summary}` : evt.summary
+            addTaskRecord(db, { taskId: evt.targetTaskId, content }, source.speakerMemberId ?? null)
             stats.taskRecords += 1
           } catch { /* 终态只读/任务已删：保留事件，跳过任务时间线 */ }
         }

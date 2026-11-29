@@ -124,6 +124,20 @@ export const api = {
   setDayStatus: (projectId: number, body: { taskId: number; day: string; status: string; note?: string }) =>
     req<import('./types').DailyCell & { eventId: number | null }>('POST', `/api/v1/projects/${projectId}/daily-board`, body),
 
+  // S82（v0.97 K85）：项目级外部用户与邀请码——名单登录可读；发码 / 停用码 / 改称呼 / 吊销仅牵头人 / 管理员
+  externalUsers: (id: number) =>
+    req<{ externalUsers: import('./types').ExternalUserRow[] }>('GET', `/api/v1/projects/${id}/external-users`),
+  externalInvites: (id: number) =>
+    req<{ invites: import('./types').ExternalInviteRow[] }>('GET', `/api/v1/projects/${id}/external-users/invites`),
+  issueExternalInvite: (id: number, p: { label?: string; maxUses?: number }) =>
+    req<{ invite: import('./types').ExternalInviteRow }>('POST', `/api/v1/projects/${id}/external-users/invites`, p),
+  revokeExternalInvite: (id: number, inviteId: number) =>
+    req<{ ok: boolean }>('DELETE', `/api/v1/projects/${id}/external-users/invites/${inviteId}`),
+  renameExternalUser: (id: number, userId: number, p: { name: string }) =>
+    req<{ externalUser: import('./types').ExternalUserRow }>('PATCH', `/api/v1/projects/${id}/external-users/${userId}`, p),
+  revokeExternalUser: (id: number, userId: number) =>
+    req<{ externalUser: import('./types').ExternalUserRow }>('DELETE', `/api/v1/projects/${id}/external-users/${userId}`),
+
   // S47（v0.52）：LLM 用量聚合（仅管理员）
   llmUsage: (days = 7) =>
     req<{ days: number; byPurpose: { purpose: string; calls: number; promptTokens: number; completionTokens: number; avgDurationMs: number | null; errors: number }[]; byDay: { day: string; calls: number; tokens: number; errors: number }[] }>(

@@ -4,19 +4,20 @@ import { assertValue } from './enums.js'
 import { audit } from './auth.js'
 
 const EVENT_COLS = `id, project_id, business_time, created_at, nature, event_type, summary, raw_snapshot,
-  source_platform, source_ref, speaker_member_id, speaker_label, confidence, status,
+  source_platform, source_ref, speaker_member_id, speaker_external_id, speaker_label, confidence, status,
   target_object, target_task_id, target_field, target_value, decided_by, decided_at, generated_by, pushed_to,
   operation_key, target_candidates, decided_candidate`
 
 /**
  * 追加项目事件（讨论面 append-only：只插入；确认流转只改 status/decided_* 决策字段，不改业务内容）。
  * LLM 信任边界：nature=suggestion 的写入一律 status=pending 等人确认；record 默认 effective。
+ * S82：speakerExternalId = 项目外部用户归因（与 speakerMemberId 互斥；speakerLabel 落外部称呼，展示面读 label）。
  */
 export function addEvent(db, evt) {
   const {
     projectId, businessTime = Date.now(), nature = 'record', eventType, summary,
     rawSnapshot = null, sourcePlatform = 'web', sourceRef = null,
-    speakerMemberId = null, speakerLabel = null, confidence = null,
+    speakerMemberId = null, speakerExternalId = null, speakerLabel = null, confidence = null,
     targetObject = 'task', targetTaskId = null, targetField = null, targetValue = null,
     generatedBy = 'system', operationKey = null, targetCandidates = null,
   } = evt
@@ -30,12 +31,12 @@ export function addEvent(db, evt) {
   const info = db
     .prepare(
       `INSERT INTO project_events (project_id, business_time, created_at, nature, event_type, summary, raw_snapshot,
-         source_platform, source_ref, speaker_member_id, speaker_label, confidence, status,
+         source_platform, source_ref, speaker_member_id, speaker_external_id, speaker_label, confidence, status,
          target_object, target_task_id, target_field, target_value, generated_by, pushed_to, operation_key, target_candidates)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?)`
     )
     .run(projectId, businessTime, Date.now(), nature, eventType, summary, rawSnapshot,
-      sourcePlatform, sourceRef, speakerMemberId, speakerLabel, confidence, status,
+      sourcePlatform, sourceRef, speakerMemberId, speakerExternalId, speakerLabel, confidence, status,
       targetObject, targetTaskId, targetField, targetValue, generatedBy, operationKey,
       targetCandidates ? JSON.stringify(targetCandidates) : null)
   return getEvent(db, Number(info.lastInsertRowid))

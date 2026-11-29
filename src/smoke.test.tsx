@@ -1317,3 +1317,73 @@ describe('S79-7 销售域配置台入口（v0.94.2）', () => {
     expect(screen.getByText(/拉报单群消息记账 \+ 同步多维表格 \+ 凭证截图归档/)).toBeTruthy()
   })
 })
+
+// PRD S82（v0.97，K85）冒烟：项目详情页「外部用户」卡片——名单可读；牵头人/管理员可生成邀请码（码只显示一次）；
+// 未用邀请码可停用；普通成员无管理入口（服务端 403 是安全边界，前端隐藏只是体验）。
+describe('S82 项目级外部身份与邀请码（v0.97）', () => {
+  const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status })
+  const detail = {
+    id: 1, name: '项目甲', templateCode: 'lianmai_365', projectTypeId: 1, typeName: '365连麦',
+    status: 'active', priority: 'medium', leadMemberId: 1, leadName: '张三', clientName: null,
+    planStartDate: null, planEndDate: null, daysToDelivery: null, tasksTotal: 0, tasksDone: 0, tasks: [], milestones: [],
+  }
+  let role = 'admin' // admin：member id 1（=牵头人）；member：member id 2（非牵头人）
+  const extFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input)
+    const method = init?.method ?? 'GET'
+    const me = role === 'admin' ? 1 : 2
+    if (url.startsWith('/api/v1/auth/me')) return json({ member: { id: me, name: '甲', role } })
+    if (url.includes('/external-users/invites') && method === 'POST') {
+      return json({ invite: { id: 9, projectId: 1, label: null, maxUses: 1, usedCount: 0, expiresAt: 1761000000000, createdAt: 1760000000000, code: '7QK2-M4XP' } }, 201)
+    }
+    if (url.includes('/external-users/invites')) {
+      return json({ invites: [{ id: 5, projectId: 1, label: '待用', maxUses: 5, usedCount: 1, expiresAt: 1761000000000, createdAt: 1760000000000 }] })
+    }
+    if (url.includes('/external-users')) {
+      return json({ externalUsers: [{ id: 2, projectId: 1, platform: 'feishu', openId: 'ou_wang', name: '王老师', status: 'active', boundAt: 1760000000000, revokedAt: null, createdAt: 1760000000000, updatedAt: 1760000000000 }] })
+    }
+    if (url.startsWith('/api/v1/projects/1/events')) return json({ events: [] })
+    if (url.startsWith('/api/v1/projects/1')) return json(detail)
+    if (url.startsWith('/api/v1/members')) return json({ members: [{ id: 1, name: '张三', status: 'active' }] })
+    if (url.startsWith('/api/v1/channels')) return json({ channels: [] })
+    return json({ tasks: [] })
+  })
+  beforeEach(() => {
+    cleanup()
+    role = 'admin'
+    extFetch.mockClear()
+    globalThis.fetch = extFetch as unknown as typeof fetch
+  })
+
+  it('S82-7: 项目详情页「外部用户」卡片——名单与未用邀请码可见；生成邀请码后码只显示一次；普通成员只读', async () => {
+    location.hash = '#/projects/1'
+    render(<StoreProvider><ProjectDetail id={1} /></StoreProvider>)
+    const list = await screen.findByTestId('external-user-list')
+    expect(await within(list).findByText('王老师')).toBeTruthy()
+    expect(within(list).getByText('有效')).toBeTruthy()
+    expect(within(list).getAllByTestId('external-invite-row')).toHaveLength(1)
+    expect(within(list).getByRole('button', { name: '吊销' })).toBeTruthy()
+    expect(within(list).getByRole('button', { name: '停用' })).toBeTruthy()
+
+    // 生成邀请码：弹窗填备注 → 生成 → 码回显一次（弹窗不自动关）；请求体带 label 与缺省次数 1
+    fireEvent.click(screen.getByRole('button', { name: '生成邀请码' }))
+    fireEvent.change(await screen.findByPlaceholderText('如：王老师'), { target: { value: '李同学' } })
+    fireEvent.click(screen.getByRole('button', { name: '生成' }))
+    expect((await screen.findByTestId('external-invite-code')).textContent).toBe('7QK2-M4XP')
+    const call = extFetch.mock.calls.find(([u, init]) => String(u).includes('/external-users/invites') && init?.method === 'POST')
+    expect(call).toBeTruthy()
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({ label: '李同学', maxUses: 1 })
+    fireEvent.click(screen.getByRole('button', { name: '完成' }))
+    expect(screen.queryByTestId('external-invite-code')).toBeNull()
+
+    // 普通成员（非牵头人）：名单仍可读，无生成 / 吊销 / 停用入口
+    cleanup()
+    role = 'member'
+    render(<StoreProvider><ProjectDetail id={1} /></StoreProvider>)
+    const list2 = await screen.findByTestId('external-user-list')
+    expect(await within(list2).findByText('王老师')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '生成邀请码' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '吊销' })).toBeNull()
+    expect(screen.queryByRole('button', { name: '停用' })).toBeNull()
+  })
+})

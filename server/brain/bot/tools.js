@@ -12,6 +12,7 @@ import { projectBrief } from '../../engine/brief.js'
 import { addEvent, confirmEvent } from '../../engine/events.js'
 import { assertValue, label } from '../../engine/enums.js'
 import { mapSpeaker, composeQuotedText } from '../extract.js'
+import { findExternalUser } from '../../engine/externalUsers.js' // S82：外部用户称呼（回读/归因）
 import { upsertChannel, canManageChannel } from '../../engine/tasks.js'
 import { createProposal, PROPOSAL_KINDS } from '../../engine/proposals.js'
 import { normalizeTypeTasks, normalizeWeekdays } from '../../engine/projectTypes.js'
@@ -73,11 +74,13 @@ async function fetchRecentDiscussion(db, env, { fetchChat, limit, lookbackSec })
   const botSeen = db.prepare(
     `SELECT 1 FROM bot_commands WHERE message_id = ? AND (kind = 'bot_reply' OR (kind = 'command' AND result != 'refused_not_mentioned'))`
   )
+  // S82：发言人名二级解析——成员名 > 本项目外部用户称呼 > 未识别
+  const nameOf = (speakerId) => mapSpeaker(db, env.platform, speakerId)?.name ?? findExternalUser(db, env.platform, speakerId, channel.projectId)?.name ?? null
   const lines = messages
     .filter((m) => m.id && !botSeen.get(m.id))
     // S78：引用原文并入行内（单行「【引用 发言人】…」，与抽取面 composeQuotedText 同口径），
     // 供 LLM 解析「这个/按这条」类指代；整行截断护栏放宽到 400（正文 200 + 引用段）
-    .map((m) => `${mapSpeaker(db, env.platform, m.speakerId)?.name || '未识别'}：${composeQuotedText(String(m.text || '').slice(0, 200), m.quoteText, m.quoteSpeakerId ? mapSpeaker(db, env.platform, m.quoteSpeakerId)?.name : null)}`.slice(0, 400))
+    .map((m) => `${nameOf(m.speakerId) || '未识别'}：${composeQuotedText(String(m.text || '').slice(0, 200), m.quoteText, m.quoteSpeakerId ? nameOf(m.quoteSpeakerId) : null)}`.slice(0, 400))
   return { lines, take }
 }
 
@@ -121,9 +124,16 @@ export async function runMinutesTool(db, env, { fetchChat, limit, hours } = {}) 
 /**
  * 写分发。ctx: { member(绑定成员), evt(原始消息事件), llm(已解析适配器), sourcePlatform('web'|'feishu'，S24) }。
  * 返回 { type: 'receipt'|'card'|'refused', text?, result?, ...card 数据 }。
+ * S82（v0.97，K85）：ctx.external（项目外部用户，无 member）只放行 checkin_task / record_event 两类，项目强制定域——
+ * 这是外部写白名单的第二道闸（第一道在 pipeline.makeExecTool，模型被诱导输出其余 kind 也不执行）。
  */
 export async function runWriteTool(db, { kind, payload = {} }, ctx) {
   try {
+    if (ctx.external && !ctx.member) {
+      if (kind === 'checkin_task') return writeExternalCheckin(db, payload, ctx)
+      if (kind === 'record_event') return writeExternalRecord(db, payload, ctx)
+      return refused('外部用户仅支持打卡与登记进展，该操作不可用', 'refused_permission')
+    }
     if (kind === 'record_event') return writeRecordEvent(db, payload, ctx)
     if (kind === 'record_wiki') return await writeRecordWiki(db, payload, ctx)
     if (kind === 'bind_wiki') return await writeBindWiki(db, payload, ctx)
@@ -320,13 +330,54 @@ function applyCheckin(db, item, payload, ctx) {
       })()
     : findRoutineTaskByHint(db, project.id, item.taskTitle ?? item.taskHint)
   const day = item.day ?? payload.day
+  // S82：操作人 = 发令成员（ctx.member）或项目外部用户（ctx.external，二者互斥；setDayStatus 校验外部用户属于该项目且有效）
   const out = setDayStatus(db, {
     projectId: project.id, taskId: task.id,
     day: day == null || day === '' ? today() : String(day),
     status: item.status ?? 'done', note: item.note,
-  }, ctx.member.id, { origin: 'bot', sourcePlatform: ctx.sourcePlatform })
+  }, ctx.member?.id ?? null, {
+    origin: 'bot', sourcePlatform: ctx.sourcePlatform,
+    externalOperator: ctx.external ? { id: ctx.external.id } : null,
+  })
   const statusLabel = { done: '完成', skip: '跳过', pending: '重置为未做' }[out.status] || out.status
   return { text: `任务「${task.title}」${out.day} ${statusLabel}${out.note ? `（${out.note}）` : ''}` }
+}
+
+// —— S82（v0.97，K85）：外部用户写白名单（仅两类）——项目强制定域为 ctx.external.projectId，操作人与归因走外部身份 ——
+
+/** 单条/批量打卡的项目一致性预检：任一 item 或 payload 指向别的项目即拒绝（防模型把指令落到其他项目）。 */
+function externalScopeRefusal(db, payload, ctx, verb) {
+  const bound = Number(ctx.external.projectId)
+  const items = Array.isArray(payload.items) ? payload.items : [payload]
+  const given = [payload.projectId, ...items.map((it) => it?.projectId)].filter((v) => v !== undefined && v !== null)
+  if (given.some((v) => Number(v) !== bound)) {
+    const project = db.prepare('SELECT name FROM projects WHERE id = ?').get(bound)
+    return refused(`外部用户只能在所属项目「${project?.name ?? `#${bound}`}」内${verb}，该任务不属于本项目`, 'refused_permission')
+  }
+  return null
+}
+
+function writeExternalCheckin(db, payload, ctx) {
+  const refusal = externalScopeRefusal(db, payload, ctx, '打卡')
+  if (refusal) return refusal
+  return writeCheckinTask(db, { ...payload, projectId: Number(ctx.external.projectId) }, ctx)
+}
+
+function writeExternalRecord(db, payload, ctx) {
+  const refusal = externalScopeRefusal(db, payload, ctx, '登记')
+  if (refusal) return refusal
+  const projectId = Number(ctx.external.projectId)
+  const project = db.prepare('SELECT id, name FROM projects WHERE id = ?').get(projectId)
+  const eventType = assertValue('eventType', String(payload.eventType || 'progress'))
+  const summary = String(payload.summary || '').trim()
+  if (!summary) return refused('summary 必填（一句中文摘要）')
+  const evt = addEvent(db, {
+    projectId, businessTime: ctx.evt?.ts || Date.now(), nature: 'record', eventType,
+    summary: summary.slice(0, 200), rawSnapshot: (ctx.evt?.text || '').slice(0, 2000) || null,
+    sourcePlatform: ctx.sourcePlatform || 'feishu', sourceRef: ctx.evt?.messageId || null,
+    speakerExternalId: ctx.external.id, speakerLabel: ctx.external.name, generatedBy: 'agent',
+  })
+  return { type: 'receipt', text: `已登记${label('eventType', eventType)}事件 #${evt.id}（项目「${project.name}」），归因 ${ctx.external.name}。` }
 }
 
 

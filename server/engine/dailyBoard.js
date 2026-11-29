@@ -206,8 +206,11 @@ export function getDailyBoard(db, projectId, { anchor, span, now = Date.now() } 
   const ids = tasks.map((t) => t.task_id)
   const records = new Map()
   if (ids.length) {
+    // S82：操作人可为成员或外部用户（operator_external_id），名字取二者其一
     for (const r of db.prepare(
-      `SELECT r.*, m.name AS operator_name FROM task_day_records r LEFT JOIN members m ON m.id = r.operator_member_id
+      `SELECT r.*, m.name AS operator_name, eu.name AS external_name FROM task_day_records r
+       LEFT JOIN members m ON m.id = r.operator_member_id
+       LEFT JOIN external_users eu ON eu.id = r.operator_external_id
        WHERE r.task_id IN (${ids.map(() => '?').join(',')}) AND r.day >= ? AND r.day <= ?`
     ).all(...ids, start, end)) {
       records.set(`${r.task_id}|${r.day}`, r)
@@ -225,7 +228,8 @@ export function getDailyBoard(db, projectId, { anchor, span, now = Date.now() } 
         status: r ? r.status : 'pending',
         note: r ? (r.note || null) : null,
         operatorMemberId: r ? r.operator_member_id : null,
-        operatorName: r ? r.operator_name : null,
+        operatorExternalId: r ? r.operator_external_id : null,
+        operatorName: r ? (r.operator_name ?? r.external_name) : null,
         source: r ? r.source : null,
         updatedAt: r ? r.updated_at : null,
       }
@@ -270,12 +274,23 @@ export function getDailyBoard(db, projectId, { anchor, span, now = Date.now() } 
  * origin：web（页面格子）| bot（机器人 checkin_task，事件归因 sourcePlatform/generatedBy 随通道）。
  * sourceRef/operationKey/businessTime（v0.91，S69-9）：抽取面自动打卡的溯源透传——源消息 id、
  * 幂等锚点（K50 同款防重放）与业务时刻（缺省 now）；web/bot 既有路径不受影响（缺省 null/now）。
+ * externalOperator（S82，v0.97/K85）：外部用户操作人 { id }——须为该项目的有效外部用户，否则 400；
+ * 落 operator_external_id（operator_member_id 置空）、事件归因 speaker_external_id + speaker_label=称呼、
+ * 审计明细带 externalUserId。by（成员 id）与 externalOperator 互斥，同时给出时以 externalOperator 为准。
  * now：时钟注入（getDailyBoard 同款；缺省真实时刻）。
  */
-export function setDayStatus(db, { projectId, taskId, day, status, note }, by, { origin = 'web', sourcePlatform, sourceRef = null, operationKey = null, businessTime, now = Date.now() } = {}) {
+export function setDayStatus(db, { projectId, taskId, day, status, note }, by, { origin = 'web', sourcePlatform, sourceRef = null, operationKey = null, businessTime, externalOperator = null, now = Date.now() } = {}) {
   const project = assertRoutineProject(db, projectId)
   if (project.status === 'closed' || project.status === 'cancelled') {
     throw Object.assign(new Error('项目已结项/取消，周视图只读（S29 终态不可逆）'), { statusCode: 409 })
+  }
+  // S82：外部操作人必须是本项目的有效外部用户（称呼以名单为准，不信任调用方传入的 name）
+  let external = null
+  if (externalOperator) {
+    const eu = db.prepare('SELECT id, name FROM external_users WHERE id = ? AND project_id = ? AND status = ?')
+      .get(Number(externalOperator.id), project.id, 'active')
+    if (!eu) throw Object.assign(new Error('外部操作人不属于该项目或已被吊销'), { statusCode: 400 })
+    external = { id: eu.id, name: eu.name }
   }
   const task = db.prepare(
     `SELECT t.id, t.title, t.kind, t.cadence, t.project_id FROM tasks t WHERE t.id = ? AND t.deleted_at IS NULL`
@@ -303,6 +318,9 @@ export function setDayStatus(db, { projectId, taskId, day, status, note }, by, {
     throw Object.assign(new Error('未做状态不带备注（备注随完成/跳过记录保留）'), { statusCode: 400 })
   }
 
+  // S82：操作人二选一——成员 by（成员 id）或外部用户 external（互斥，operator_*_id 另一列置空）
+  const operatorMemberId = external ? null : (by ?? null)
+  const operatorExternalId = external?.id ?? null
   const tx = db.transaction(() => {
     const cur = db.prepare('SELECT * FROM task_day_records WHERE task_id = ? AND day = ?').get(task.id, dayStr)
     // 变更判定：pending 重置仅在已有记录行时算变更（幂等重置无行不产事件）；done/skip 按状态或备注变化判定
@@ -314,13 +332,13 @@ export function setDayStatus(db, { projectId, taskId, day, status, note }, by, {
       if (cur) db.prepare('DELETE FROM task_day_records WHERE task_id = ? AND day = ?').run(task.id, dayStr)
     } else if (cur) {
       db.prepare(
-        'UPDATE task_day_records SET status = ?, note = ?, operator_member_id = ?, source = ?, updated_at = ? WHERE task_id = ? AND day = ?'
-      ).run(nextStatus, cleanNote || '', by ?? null, origin, now, task.id, dayStr)
+        'UPDATE task_day_records SET status = ?, note = ?, operator_member_id = ?, operator_external_id = ?, source = ?, updated_at = ? WHERE task_id = ? AND day = ?'
+      ).run(nextStatus, cleanNote || '', operatorMemberId, operatorExternalId, origin, now, task.id, dayStr)
       rowExistsAfter = true
     } else {
       db.prepare(
-        'INSERT INTO task_day_records (task_id, day, status, note, operator_member_id, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)'
-      ).run(task.id, dayStr, nextStatus, cleanNote || '', by ?? null, origin, now, now)
+        'INSERT INTO task_day_records (task_id, day, status, note, operator_member_id, operator_external_id, source, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      ).run(task.id, dayStr, nextStatus, cleanNote || '', operatorMemberId, operatorExternalId, origin, now, now)
       rowExistsAfter = true
     }
     let eventId = null
@@ -331,13 +349,15 @@ export function setDayStatus(db, { projectId, taskId, day, status, note }, by, {
         summary: `🗓 任务「${task.title}」${dayStr} ${label('dayStatus', nextStatus)}${cleanNote ? `：${cleanNote}` : ''}`,
         sourcePlatform: origin === 'bot' ? (sourcePlatform || 'feishu') : 'web',
         sourceRef, operationKey,
-        speakerMemberId: by ?? null,
+        speakerMemberId: operatorMemberId,
+        speakerExternalId: operatorExternalId,
+        speakerLabel: external?.name ?? null,
         generatedBy: origin === 'bot' ? 'agent' : 'web',
       })
       eventId = evt.id
       audit(db, {
-        memberId: by, action: 'task.dayStatus', objectType: 'task', objectId: task.id,
-        detail: { projectId: project.id, day: dayStr, status: nextStatus, from: cur?.status ?? null, origin },
+        memberId: operatorMemberId, action: 'task.dayStatus', objectType: 'task', objectId: task.id,
+        detail: { projectId: project.id, day: dayStr, status: nextStatus, from: cur?.status ?? null, origin, ...(external ? { externalUserId: external.id } : {}) },
       })
     }
     const after = rowExistsAfter ? db.prepare('SELECT * FROM task_day_records WHERE task_id = ? AND day = ?').get(task.id, dayStr) : null
@@ -349,14 +369,13 @@ export function setDayStatus(db, { projectId, taskId, day, status, note }, by, {
 
 function shapeCell(db, day, row) {
   if (!row) {
-    return { day, status: 'pending', note: null, operatorMemberId: null, operatorName: null, source: null, updatedAt: null }
+    return { day, status: 'pending', note: null, operatorMemberId: null, operatorExternalId: null, operatorName: null, source: null, updatedAt: null }
   }
-  const m = row.operator_member_id
-    ? db.prepare('SELECT name FROM members WHERE id = ?').get(row.operator_member_id)
-    : null
+  const nameOf = (table, id) => (id ? db.prepare(`SELECT name FROM ${table} WHERE id = ?`).get(id)?.name ?? null : null)
   return {
     day, status: row.status, note: row.note || null,
-    operatorMemberId: row.operator_member_id ?? null, operatorName: m?.name ?? null,
+    operatorMemberId: row.operator_member_id ?? null, operatorExternalId: row.operator_external_id ?? null,
+    operatorName: nameOf('members', row.operator_member_id) ?? nameOf('external_users', row.operator_external_id),
     source: row.source, updatedAt: row.updated_at,
   }
 }
