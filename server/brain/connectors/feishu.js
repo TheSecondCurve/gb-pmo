@@ -481,7 +481,7 @@ export async function bitableListRecords(cfg, baseToken, tableId) {
     const query = { page_size: '500' }
     if (pageToken) query.page_token = pageToken
     const data = await feishuApi(cfg, `/bitable/v1/apps/${baseToken}/tables/${tableId}/records`, { query })
-    for (const r of data.records || []) out.push({ recordId: r.record_id, fields: r.fields || {} })
+    for (const r of data.items || []) out.push({ recordId: r.record_id, fields: r.fields || {} }) // 真实形态 = items（v0.99.2 线上实证：读 records 恒空、回灌扫 0 行）
     pageToken = data.has_more ? data.page_token : ''
   } while (pageToken)
   return out

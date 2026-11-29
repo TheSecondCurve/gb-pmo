@@ -118,7 +118,7 @@ export const DEFAULT_SETTINGS = {
     salesEnabled: false,               // 默认关——云文档 scope/外部群/表格授权配齐后手动开（S22 同构）
     salesReportCron: '0 20 * * *',     // 销售每日汇总播报（S79，默认 20:00；日级幂等——当日已推不重发）
     salesReportEnabled: false,         // 默认关，与 salesEnabled 同批开启
-    salesBitableCron: '0 22 * * *',    // 位表回灌（S84，默认每日 22:00；位表手工/迁移行→库，全表 upsert 幂等）
+    salesBitableCron: '30 22 * * *',   // 位表回灌（S84，默认每日 22:30，v0.99.2 用户改定；位表手工/迁移行→库，全表 upsert 幂等）
     salesBitableSyncEnabled: true,     // 默认开——凭证默认值即生产值，未配全时 runner 内跳过
   },
   // S22 项目日历：feishuCalendarId 空=未初始化（配置台「外部依赖→飞书」初始化写入；同步任务静默跳过）
