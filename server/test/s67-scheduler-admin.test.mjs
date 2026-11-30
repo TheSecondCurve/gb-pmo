@@ -28,7 +28,7 @@ describe('S67 定时任务集中配置', () => {
       morningCron: '30 9 * * *', morningEnabled: true, // v0.75 新增（S68 每日项目群晨报）
       salesCron: '*/30 * * * *', salesEnabled: false, // v0.94 新增（S79 销售报单抽取，默认 30 分钟，默认关）
       salesReportCron: '0 20 * * *', salesReportEnabled: false, // v0.94 新增（S79 销售每日汇总播报）
-      salesBitableCron: '30 22 * * *', salesBitableSyncEnabled: true, // v0.99 新增（S84 位表回灌，位表→库每日同步；v0.99.2 默认 22:30）
+      salesBitableCron: '45 21 * * *', salesBitableSyncEnabled: true, // v0.99 新增（S84 位表回灌，位表→库每日同步；v0.99.4 默认 21:45）
     })
     // 任务表 10 项，晨报/销售/位表回灌在内
     expect(TASKS.map((t) => t.key)).toEqual(['extraction', 'alerts', 'report', 'calendarSync', 'backup', 'digest', 'morning', 'salesExtraction', 'salesReport', 'salesBitableSync'])
