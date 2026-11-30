@@ -186,19 +186,19 @@ describe('S84-5 配置与调度', () => {
     } finally { boom.restore() }
   })
 
-  it('S84-5: 调度注册——22:30 触发、日级锚补跑、可关；手动 runTask 落台账；未知任务 400', async () => {
+  it('S84-5: 调度注册——21:45 触发、日级锚补跑、可关；手动 runTask 落台账；未知任务 400', async () => {
     const D = '2026-11-29'
     const at = (h, m, s = 0) => Date.parse(`${D}T${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}+08:00`)
     let cfg = getSetting(ctx.db, 'scheduler')
-    expect(cfg.salesBitableCron).toBe('30 22 * * *')
+    expect(cfg.salesBitableCron).toBe('45 21 * * *')
     expect(cfg.salesBitableSyncEnabled).toBe(true)
-    expect(dueTasks(cfg, { salesBitableSync: 0 }, at(22, 30, 30))).toContain('salesBitableSync')
-    expect(dueTasks(cfg, { salesBitableSync: at(22, 35) }, at(22, 40))).not.toContain('salesBitableSync') // 当日已跑不再触发
+    expect(dueTasks(cfg, { salesBitableSync: 0 }, at(21, 45, 30))).toContain('salesBitableSync')
+    expect(dueTasks(cfg, { salesBitableSync: at(21, 50) }, at(21, 55))).not.toContain('salesBitableSync') // 当日已跑不再触发
     expect(initialLastRun(ctx.db, 'salesBitableSync', at(10, 0))).toBe(bjDayStartMs(at(10, 0))) // 日级锚：停机跨 22:00 补跑
 
     setSetting(ctx.db, 'scheduler', { salesBitableSyncEnabled: false })
     cfg = getSetting(ctx.db, 'scheduler')
-    expect(dueTasks(cfg, { salesBitableSync: 0 }, at(22, 30, 30))).not.toContain('salesBitableSync')
+    expect(dueTasks(cfg, { salesBitableSync: 0 }, at(21, 45, 30))).not.toContain('salesBitableSync')
     setSetting(ctx.db, 'scheduler', { salesBitableSyncEnabled: true })
 
     // 手动触发走真实 runner（fetch 注桩），落 scheduler_runs 台账
