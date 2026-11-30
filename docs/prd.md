@@ -1281,7 +1281,7 @@
 >   - S83-5 配置：`sales.targetTableId` 默认值即生产表 id，配置台/API 可改（可空 = 关闭目标节，S81 同构）。
 
 > **场景 S84（P0）— 销售（机器人·销售群）— 位表回灌：多维表格手工/迁移成交行每日同步入库（v0.99，K87）**
-> - 触发角色/时机：调度器按 `salesBitableCron`（默认每日 22:30，v0.99.2 用户改定）定时跑 `salesBitableSync`；手动触发（scheduler/run）同样生效。
+> - 触发角色/时机：调度器按 `salesBitableCron`（默认每日 21:45，v0.99.4 用户改定——赶在 22:00 日报前）定时跑 `salesBitableSync`；手动触发（scheduler/run）同样生效。
 > - 操作内容：实时读多维表格「成交登记总表」（`sales.baseToken/tableId`），只取**源消息ID 为空**的行（管线行以 source='bot' 在库、由正向同步维护）；字段映射与归一（产品/小助手/付款平台/是否类复用 salesParser 归一器，与管线行同口径）后落库。
 > - 产生/变更的记录：`sales_records` 新增行（source='manual'——0041 预留值；message_id=`bt_<recordId>` 合成键；synced_record_id 立即回填防正向重复推）与既有行的字段更新（位表改动以位表为准，K87）。无新迁移无新表。
 > - 完成标志：位表独有行（历史迁移/手工补录）进入库统计口径；重跑零重复；位表改金额次日同步生效；当晚报表/目标进度随之修正（回填后本月 55 单 ¥158,791、目标完成率 38.1%）。
@@ -1291,7 +1291,7 @@
 >   - S84-2 幂等：同一位表行重放零重复（bt_ 合成键判重）；订单号与既有管线行冲突 → 跳过不落行（防重复计数）。
 >   - S84-3 以位表为准（新增+更新）：位表改字段 → 按合成键比对更新库内行；**位表删行不镜像**（库内保留，用户拍板——真删极罕见，删除语义待真实需求再议）。
 >   - S84-4 防回流：摄取行 synced_record_id 即刻回填 recordId——正向同步（synced_record_id IS NULL 补推）不会把回灌行再推回位表造成重复行。
->   - S84-5 配置与调度：`salesBitableCron/salesBitableSyncEnabled` 可改可关（默认 22:30/开）；`baseToken/tableId` 未配置或位表读取失败 → 本轮跳过不抛（台账可见）；停机跨 22:00 补跑（日级锚，upsert 天然幂等）。
+>   - S84-5 配置与调度：`salesBitableCron/salesBitableSyncEnabled` 可改可关（默认 21:45/开）；`baseToken/tableId` 未配置或位表读取失败 → 本轮跳过不抛（台账可见）；停机跨 22:00 补跑（日级锚，upsert 天然幂等）。
 
 **P1/P2 场景（编号预分配，细节在晋级时补全）：**
 
