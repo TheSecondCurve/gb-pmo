@@ -66,6 +66,29 @@ export function parseAmount(raw) {
   return m[2] ? Math.round(n * 10000 * 100) / 100 : Math.round(n * 100) / 100
 }
 
+const formatMoney = (n) => `¥${Number(n).toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`
+
+/**
+ * 分销入账口径归一（S79-8，v0.99.5，K79 修订）：模板解析与 LLM 兜底共用。
+ * 只要给出有效 netAmount（女商入账销售额），即作为实际入账 amount；若同时给出原成交金额
+ * grossAmount，则将「成交总金额 ¥…」追加至 note（已有备注以「；」拼接，已有同类标记不重复拼）。
+ * 未给出有效 netAmount 时回退 grossAmount，备注保持原样（兼容自营单沿用含空行的统一模板）。
+ */
+export function resolveBookingAmount({ grossAmount = null, netAmount = null, note = '' } = {}) {
+  const baseNote = String(note ?? '').trim().replace(/^[_＿\s]+$/, '')
+  if (netAmount != null) {
+    let mergedNote = baseNote
+    if (grossAmount != null) {
+      const tag = `成交总金额 ${formatMoney(grossAmount)}`
+      if (!/成交总金额\s*[¥￥]?\s*[\d,]/.test(mergedNote)) {
+        mergedNote = mergedNote ? `${mergedNote}；${tag}` : tag
+      }
+    }
+    return { amount: netAmount, note: mergedNote }
+  }
+  return { amount: grossAmount, note: baseNote }
+}
+
 // 成交日期归一 → 北京日历日（S19）。v0.95.4「大幅度容忍」（用户拍板）：
 // 全角数字/全角标点自动折半角；年/月/日/号 与 - / . 空格任意混用作分隔（2026年11.19、11月19号、
 // 2026 11 19 全认）；相对词 今天/昨天/前天。月日缺年缺省当年（早于半年前归明年）。
@@ -104,6 +127,7 @@ export function parseDealDate(raw, { today: todayStr = today() } = {}) {
 const FIELD_ALIASES = {
   dealDate: ['成交日期', '日期'],
   amount: ['成交金额', '金额'],
+  netAmount: ['女商入账销售额', '女商入账金额', '女商入账额', '入账销售额', '入账金额', '女商入账'],
   product: ['成交产品', '购买产品', '产品'],
   assistant: ['成交小助手', '小助手'],
   customerNick: ['客户昵称/标识', '客户昵称', '客户标识'],
@@ -124,8 +148,8 @@ const LINE_MATCHERS = Object.entries(FIELD_ALIASES)
   .map(([alias, key]) => [new RegExp(`^\\s*${alias}\\s*[:：]\\s*(.*)$`), key, alias])
 
 // 报单强信号关键词（S79-3）：驱动 LLM 兜底——收窄到「报单/出单/开单/签单/成交了」类动作词，
-// 裸「成交」不进（「这个月冲 30 万成交目标」是目标讨论不是报单，防闲聊烧 LLM）。
-const REPORT_HINTS = /报单|出单|开单|签单|成交了|成交一单|成交 1|成交1/
+// 裸「成交」不进（「这个月冲 30 万成交目标」是目标讨论不是报单，防闲聊烧 LLM）；S79-8 增「女商入账」。
+const REPORT_HINTS = /报单|出单|开单|签单|成交了|成交一单|成交 1|成交1|女商入账/
 export function looksLikeReport(text) {
   const s = String(text ?? '')
   if (!s.trim()) return false
@@ -165,9 +189,12 @@ export function parseReport(text, opts = {}) {
   if (!matched) return { matched: false, fields: null, missing: [], fieldLineCount }
 
   const dealDay = raw.dealDate !== undefined ? parseDealDate(raw.dealDate, opts) : null
+  const grossAmount = raw.amount !== undefined ? parseAmount(raw.amount) : null
+  const netAmount = raw.netAmount !== undefined ? parseAmount(raw.netAmount) : null
+  const { amount, note } = resolveBookingAmount({ grossAmount, netAmount, note: raw.note })
   const fields = {
     dealDay,
-    amount: raw.amount !== undefined ? parseAmount(raw.amount) : null,
+    amount,
     orderNo: String(raw.orderNo ?? '').trim(),
     product: normalizeProduct(raw.product),
     assistant: normalizeAssistant(raw.assistant),
@@ -179,7 +206,7 @@ export function parseReport(text, opts = {}) {
     voucher: String(raw.voucher ?? '').trim(),
     selfOwned: normalizeYesNo(raw.selfOwned),
     distribution: normalizeYesNo(raw.distribution),
-    note: String(raw.note ?? '').trim().replace(/^[_＿\s]+$/, ''), // 模板占位符「____」归一为空
+    note,
   }
   // v0.95.3（K81 边界修订）：订单号降级可选——外部渠道成交（线下/外部链接）天然无单号
   // （线上实证：刘润链接单被拦 pending）。防重改由组合查重兜底（客户+日+金额，对所有记录生效）。
