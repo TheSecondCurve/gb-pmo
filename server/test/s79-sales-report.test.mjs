@@ -8,7 +8,7 @@ import { setSetting, getSetting } from '../engine/settings.js'
 import { parseReport, parseAmount, parseDealDate, looksLikeReport } from '../engine/salesParser.js'
 import { runSalesExtraction } from '../brain/salesExtract.js'
 import { syncPendingToBitable } from '../brain/salesSync.js'
-import { salesSummary, listSalesRecords, insertSalesRecord, recordSalesMessage } from '../engine/sales.js'
+import { salesSummary, targetProgress, listSalesRecords, insertSalesRecord, recordSalesMessage } from '../engine/sales.js'
 import { dailySalesReport, buildSalesReportText } from '../brain/salesReport.js'
 import { dueTasks } from '../brain/scheduler.js'
 
@@ -329,5 +329,124 @@ describe('S79-7 配置：默认值即生产值、可改、开关默认关', () =
     expect(looksLikeReport('【销售成交报单】')).toBe(true)
     expect(looksLikeReport('这个月冲30万成交目标！')).toBe(false)
     expect(looksLikeReport('早上好')).toBe(false)
+  })
+})
+
+describe('S79-8 分销入账口径：女商入账销售额入 amount、原成交金额入备注（v0.99.5，K79 修订）', () => {
+  it('S79-8: 模板同时填成交金额与女商入账销售额——以入账额入账、原总额拼备注；不强依赖分销标记', () => {
+    const withNote = `【销售成交报单】
+成交日期：2026年12月02日
+成交金额：¥10,000
+女商入账销售额：¥3,000
+成交产品：合作机构私董课
+成交小助手：漫漫
+客户昵称/标识：李总
+订单号：DIST001
+备注：合作机构分销`
+    const r1 = parseReport(withNote)
+    expect(r1.matched).toBe(true)
+    expect(r1.missing).toEqual([])
+    expect(r1.fields.amount).toBe(3000)
+    expect(r1.fields.note).toBe('合作机构分销；成交总金额 ¥10,000')
+
+    // 原备注为空或模板占位符：不带前导分号
+    const noNote = withNote.replace('备注：合作机构分销', '备注：____')
+    const r2 = parseReport(noNote)
+    expect(r2.fields.amount).toBe(3000)
+    expect(r2.fields.note).toBe('成交总金额 ¥10,000')
+  })
+
+  it('S79-8: 字段别名容错 / 仅填入账额可独立入账 / 模板留空或占位符回退成交金额', () => {
+    for (const alias of ['女商入账销售额', '女商入账金额', '女商入账额', '入账销售额', '入账金额', '女商入账']) {
+      const txt = `成交日期：2026-12-02\n成交金额：1万\n${alias}：0.3万`
+      const r = parseReport(txt)
+      expect(r.matched).toBe(true)
+      expect(r.missing).toEqual([])
+      expect(r.fields.amount).toBe(3000)
+      expect(r.fields.note).toBe('成交总金额 ¥10,000')
+    }
+
+    // 仅填女商入账销售额（未填成交金额）：直接入账且不往备注写总金额
+    const netOnly = `成交日期：2026-12-02\n女商入账销售额：2500元\n客户昵称：周姐`
+    const rNet = parseReport(netOnly)
+    expect(rNet.matched).toBe(true)
+    expect(rNet.missing).toEqual([])
+    expect(rNet.fields.amount).toBe(2500)
+    expect(rNet.fields.note).toBe('')
+
+    // 统一模板自营单：女商入账销售额留空或占位符 → 回退使用成交金额
+    for (const blank of ['', '   ', '无', '-', '——', '____']) {
+      const selfDeal = `成交日期：2026-12-02\n成交金额：¥3,650\n女商入账销售额：${blank}\n备注：自营`
+      const rSelf = parseReport(selfDeal)
+      expect(rSelf.missing).toEqual([])
+      expect(rSelf.fields.amount).toBe(3650)
+      expect(rSelf.fields.note).toBe('自营')
+    }
+
+    expect(looksLikeReport('客户张总买了合作课，女商入账 3000')).toBe(true)
+  })
+
+  it('S79-8: 端到端管线（模板+LLM 兜底）→ 入库/汇总/目标进度/多维表格同步全按入账额口径', async () => {
+    ctx.db.prepare('DELETE FROM sales_records').run()
+    ctx.db.prepare('DELETE FROM sales_messages').run()
+    setSetting(ctx.db, 'sales', { chatId: 'oc_s79_8', baseToken: 'base_s79_8', tableId: 'tbl_s79_8', targetTableId: '' })
+
+    const tplReport = `【销售成交报单】
+成交日期：2026年12月02日
+成交金额：¥10,000
+女商入账销售额：¥3,000
+成交产品：合作机构课
+客户昵称/标识：分销客A
+订单号：S798DIST01
+是否涉及分销：是
+备注：联合课程`
+    const { llm } = scriptedLlm(JSON.stringify({
+      isReport: true, confidence: 0.92,
+      fields: {
+        dealDate: '2026-12-02', amount: '2万', netAmount: '5000元',
+        orderNo: 'S798DIST02', product: '合作机构课', assistant: '漫漫',
+        customerNick: '分销客B', distribution: '是', note: '口语补报',
+      },
+    }))
+    const items = [
+      msg('om_s798_1', tplReport, 20001),
+      msg('om_s798_2', '合作课客户分销客B 总价2万 女商入账5000 订单号S798DIST02', 20002),
+    ]
+    const bitablePayloads = []
+    const s = stubFetch([
+      TOKEN_OK,
+      ['/im/v1/messages', () => ({ code: 0, data: { has_more: false, items } })],
+      ['/bitable/v1/apps/', (u, opts) => {
+        bitablePayloads.push(JSON.parse(opts.body))
+        return { code: 0, data: { records: [{ id: 'recD1' }, { id: 'recD2' }] } }
+      }],
+    ])
+    try {
+      const r = await runSalesExtraction(ctx.db, { llm, send: () => {} })
+      expect(r.recorded).toBe(2)
+      expect(r.llmUsed).toBe(1)
+      expect(r.synced).toBe(2)
+
+      const rows = listSalesRecords(ctx.db, { fromDay: '2026-12-02', toDay: '2026-12-02' })
+      const rec1 = rows.find((x) => x.orderNo === 'S798DIST01')
+      const rec2 = rows.find((x) => x.orderNo === 'S798DIST02')
+      expect(rec1.amount).toBe(3000)
+      expect(rec1.note).toBe('联合课程；成交总金额 ¥10,000')
+      expect(rec2.amount).toBe(5000)
+      expect(rec2.note).toBe('口语补报；成交总金额 ¥20,000')
+
+      // 日/月汇总与 S83 目标进度自动按入账额统计（3000 + 5000 = 8000，非 30000）
+      const summary = salesSummary(ctx.db, { day: '2026-12-02' })
+      expect(summary.today).toEqual({ count: 2, amount: 8000 })
+      expect(summary.month).toEqual({ count: 2, amount: 8000 })
+      const tp = targetProgress(ctx.db, { day: '2026-12-02', target: { start: '2026-12-01', end: '2026-12-31', amount: 100000 } })
+      expect(tp.doneAmount).toBe(8000)
+      expect(tp.rate).toBeCloseTo(0.08)
+
+      // 多维表格同步的「金额」为入账额、「备注」带原成交总金额
+      const syncedFields = bitablePayloads[0].records.map((x) => x.fields)
+      expect(syncedFields.find((f) => f.订单编号 === 'S798DIST01')).toMatchObject({ 金额: 3000, 备注: '联合课程；成交总金额 ¥10,000' })
+      expect(syncedFields.find((f) => f.订单编号 === 'S798DIST02')).toMatchObject({ 金额: 5000, 备注: '口语补报；成交总金额 ¥20,000' })
+    } finally { s.restore() }
   })
 })

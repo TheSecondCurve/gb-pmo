@@ -6,7 +6,7 @@
 
 import { getSetting } from '../engine/settings.js'
 import { getLlm, parseJsonLoose } from './llm.js'
-import { parseReport, looksLikeReport, normalizeAssistant, normalizeProduct, normalizePayPlatform, normalizeYesNo, parseAmount, parseDealDate } from '../engine/salesParser.js'
+import { parseReport, looksLikeReport, normalizeAssistant, normalizeProduct, normalizePayPlatform, normalizeYesNo, parseAmount, parseDealDate, resolveBookingAmount } from '../engine/salesParser.js'
 import { parseOpsReport, looksLikeOpsReport, looksLikeLeadsMessage, parseLeadsMessage } from '../engine/opsParser.js'
 import {
   recordSalesMessage, updateSalesMessageStatus, salesCursor,
@@ -20,14 +20,16 @@ import * as feishu from './connectors/feishu.js'
 import { syncPendingToBitable, syncVoucherBackfill } from './salesSync.js'
 import { syncOpsToBitable } from './opsSync.js'
 
-/** LLM 兜底（S79-3）：非模板但含成交语义的消息 → 结构化 JSON（同一套字段名，落库前同归一校验）。 */
+/** LLM 兜底（S79-3/S79-8）：非模板但含成交语义的消息 → 结构化 JSON（同一套字段名，落库前同归一校验）。 */
 async function llmFallback(llm, text, { today: todayStr }) {
   const sys = [
     '你是销售成交报单解析器。用户消息是销售群里的成交报单（可能不按模板格式）。',
     '提取字段并以 JSON 返回：{"isReport":boolean,"confidence":number,',
-    '"fields":{"dealDate":"YYYY-MM-DD 或 2026年11月18日 等原样","amount":"金额原样（含万/元单位）",',
+    '"fields":{"dealDate":"YYYY-MM-DD 或 2026年11月18日 等原样","amount":"原成交总金额（含万/元单位）",',
+    '"netAmount":"女商入账销售额（分销合作产品若有单独报女商入账金额则填，否则留空字符串）",',
     '"orderNo":"订单号","product":"","assistant":"","customerNick":"","payPlatform":"","tradeNo":"",',
     '"selfOwned":"是/否","distribution":"是/否","note":""}}',
+    '若消息同时提及成交总金额与女商入账销售额，分别填入 amount 与 netAmount，不要自行把总金额写进 note。',
     '不是成交报单（闲聊/动员/目标讨论）则 {"isReport":false}。只回 JSON，不要多余文本。',
   ].join('\n')
   const raw = await llm.complete([{ role: 'system', content: sys }, { role: 'user', content: text }], { json: true })
@@ -35,9 +37,12 @@ async function llmFallback(llm, text, { today: todayStr }) {
   if (!parsed || typeof parsed !== 'object' || !parsed.isReport) return null
   if (typeof parsed.confidence === 'number' && parsed.confidence < 0.6) return null
   const f = parsed.fields || {}
+  const grossAmount = f.amount != null ? parseAmount(String(f.amount)) : null
+  const netAmount = f.netAmount != null ? parseAmount(String(f.netAmount)) : null
+  const { amount, note } = resolveBookingAmount({ grossAmount, netAmount, note: f.note })
   return {
     dealDay: f.dealDate ? parseDealDate(f.dealDate, { today: todayStr }) : null,
-    amount: f.amount != null ? parseAmount(String(f.amount)) : null,
+    amount,
     orderNo: String(f.orderNo ?? '').trim(),
     product: normalizeProduct(f.product),
     assistant: normalizeAssistant(f.assistant),
@@ -49,7 +54,7 @@ async function llmFallback(llm, text, { today: todayStr }) {
     voucher: '',
     selfOwned: normalizeYesNo(f.selfOwned),
     distribution: normalizeYesNo(f.distribution),
-    note: String(f.note ?? '').trim(),
+    note,
   }
 }
 
