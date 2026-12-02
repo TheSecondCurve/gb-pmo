@@ -612,3 +612,11 @@
 - 边界：本月口径分母是近似锚（沿用旧目标金额），新目标录入后自然切换回周期口径；engine `targetProgress` 保持周期语义（区间外返回 null），本月装配在 brain 层（`resolveTarget` 直接用 `sales.month`，零新查询）；读取失败/无有效行省略逻辑不变。
 - 推翻：K86 第④点中「无命中 → `target=null` 省节」的后半句（保留读取失败省节）。
 - 影响：`brain/salesReport.js`（`resolveTarget` 增本月降级分支，target 对象加 `scope: 'period'|'month'`）；`bot/cards.js` 与 `buildSalesReportText` 按 scope 渲染两形态；S83 验收 S83-2/S83-3 措辞修订（prd/scenarios）；s83 测试增周期外/无有效行用例。
+
+## K79 修订（v0.99.5）：分销报单「女商入账销售额」入账口径——不改库表，入账额写 amount、原总额入备注（S79-8）
+
+- 决策：用户 2026-12-02 拍板：团队在销售群报分销合作机构产品时，除原「成交金额」外新增「女商入账销售额」字段；该入账额作为实际成交金额入账并参与日/月汇总及 S83 目标进度统计，原来的成交总金额写入备注，**不改数据库列、不改多维表格列结构**。落地：①`salesParser.js` 新增 `netAmount` 字段及常见别名容错（`女商入账销售额`/`女商入账金额`/`女商入账额`/`入账销售额`/`入账金额`/`女商入账`，按长度降序排在 `成交金额`/`金额` 之前避免截胡）；②抽公共纯函数 `resolveBookingAmount({ grossAmount, netAmount, note })` 供模板解析与 LLM 兜底共用：只要 `netAmount != null`（不强校验 `是否涉及分销=是`），即设 `amount = netAmount`，若同时提供了 `grossAmount != null` 则把 `成交总金额 ¥…` 追加进 `note`（原备注非空用 `；` 连接，已含同类标记不重复拼）；仅填 `netAmount` 无 `grossAmount` 时正常入账、不写多余备注；模板里 `女商入账销售额` 留空或填 `无`/`-`/`____` 占位符时 `parseAmount` 返回 `null`，自动回退 `grossAmount`（兼容自营单沿用统一模板）；③`salesExtract.js` 的 `llmFallback` 提示词与返回映射同步增加 `netAmount` 并复用 `resolveBookingAmount`，`REPORT_HINTS` 增 `女商入账`。
+- 理由：零迁移、零位表改列，下游全部统计口径（`salesSummary`、`targetProgress`、多维表格「金额/备注」同步、无单号组合查重）天然按入账额生效；确定性解析与 LLM 兜底共享同一收敛函数，杜绝双路径口径漂移。
+- 边界：仅作用于未来群报单解析，不自动回写历史存量行；S84 位表回灌与 S81 运营日报对账逻辑保持现状（手工补录按同规则将入账额填「金额」、原总额填「备注」）。
+- 推翻：无（K79 金额解析口径的增量扩展）。
+- 影响：`engine/salesParser.js`（新增 `netAmount` 别名、`REPORT_HINTS` 扩充、导出 `resolveBookingAmount`）；`brain/salesExtract.js`（`llmFallback` 提 `netAmount` 并调用 `resolveBookingAmount`）；验收新增 S79-8（prd/scenarios/s79 测试）。
