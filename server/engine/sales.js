@@ -124,27 +124,60 @@ export function salesSummary(db, { day = today() } = {}) {
 }
 
 /**
+ * 目标匹配集（S83-6/S83-7，v0.99.7，K89）：个人目标行 = 目标对象本身 ∪ 包含账号（去重、剥空白）；
+ * 总目标行（无目标对象）为空集 = 不过滤。`sales_records.assistant` 同列混有人名（管线报单归发言人）
+ * 与账号名（位表手工行），个人完成额必须按整个匹配集统计。
+ */
+export function targetMatchNames(target) {
+  const out = []
+  for (const n of [target?.name, ...(Array.isArray(target?.accounts) ? target.accounts : [])]) {
+    const s = String(n ?? '').trim()
+    if (s && !out.includes(s)) out.push(s)
+  }
+  return out
+}
+
+/**
  * 目标进度（S83，v0.98，K86）：当日命中目标区间时的进度口径。
  * target = { start, end, amount }（北京日串，来自「成交目标设定表」实时读——位表为目标设定真相源，
  * 区间内成交额仍以 sales_records 为准，K79 口径延续）。
  * 区间累计 = deal_day ∈ [start, day] 金额合计（区间外前后记录不计入）；完成率可超 100%；
  * 剩余天数 = 截止 − 当日 + 1（含今日）。无效目标 / 当日不在区间 → null（播报侧整节省略）。
+ * v0.99.7（K89）：target 带 name（个人目标行）时按匹配集过滤 assistant，返回体附 name；
+ * 无 name 的目标（总目标行/旧形态）不过滤、返回体逐字段不变。
  */
 export function targetProgress(db, { day = today(), target } = {}) {
   const amount = Number(target?.amount)
   if (!target || !isCalendarDay(target.start) || !isCalendarDay(target.end) || !(amount > 0)) return null
   if (target.start > day || day > target.end) return null
-  const doneAmount = db.prepare(
-    'SELECT COALESCE(SUM(amount), 0) AS amount FROM sales_records WHERE deal_day >= ? AND deal_day <= ?'
-  ).get(target.start, day).amount
-  return {
-    start: target.start,
-    end: target.end,
-    targetAmount: amount,
-    doneAmount,
-    rate: doneAmount / amount,
-    daysLeft: dayDiff(day, target.end) + 1,
-  }
+  const names = target.name ? targetMatchNames(target) : []
+  const doneAmount = (names.length
+    ? db.prepare(
+      `SELECT COALESCE(SUM(amount), 0) AS amount FROM sales_records WHERE deal_day >= ? AND deal_day <= ?
+         AND assistant IN (${names.map(() => '?').join(', ')})`
+    ).get(target.start, day, ...names).amount
+    : db.prepare(
+      'SELECT COALESCE(SUM(amount), 0) AS amount FROM sales_records WHERE deal_day >= ? AND deal_day <= ?'
+    ).get(target.start, day).amount)
+  const out = { start: target.start, end: target.end, targetAmount: amount, doneAmount, rate: doneAmount / amount, daysLeft: dayDiff(day, target.end) + 1 }
+  if (target.name) out.name = target.name
+  return out
+}
+
+/**
+ * 未分配成交（S83-8，v0.99.7，K89）：总目标区间 [start, day] 内、assistant 不属于任何生效个人匹配集
+ * 的金额合计与单数。exclude 为空 = 取区间全部（调用方自行决定是否展示）；start 晚于 day → 0。
+ */
+export function unassignedTargetAmount(db, { day = today(), start, exclude = [] } = {}) {
+  if (!isCalendarDay(start) || start > day) return { amount: 0, count: 0 }
+  const names = [...new Set((exclude ?? []).map((n) => String(n ?? '').trim()).filter(Boolean))]
+  const row = (names.length
+    ? db.prepare(
+      `SELECT COALESCE(SUM(amount), 0) AS amount, COUNT(*) AS n FROM sales_records WHERE deal_day >= ? AND deal_day <= ?
+         AND assistant NOT IN (${names.map(() => '?').join(', ')})`
+    ).get(start, day, ...names)
+    : db.prepare('SELECT COALESCE(SUM(amount), 0) AS amount, COUNT(*) AS n FROM sales_records WHERE deal_day >= ? AND deal_day <= ?').get(start, day))
+  return { amount: row.amount, count: row.n }
 }
 
 // —— S80（v0.94.1，K80）报单凭证截图归属与记账 ——

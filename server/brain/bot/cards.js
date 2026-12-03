@@ -280,6 +280,8 @@ const salesMoney = (n) => `¥${Number(n).toLocaleString('zh-CN', { maximumFracti
  * 汇总日/本月后可附「🎯 目标进度」行（S83 两形态：周期口径=区间累计+剩余天数，本月口径=本月累计无剩余，
  * v0.99.1）；表无有效行/读取失败不渲染。绿色 header。
  * v0.99.6（K88）：播报改次日早 09:00 汇总昨日全天，文案用「当日成交/当日运营动作」（不再写「今日」）。
+ * v0.99.7（K89）：target.persons（个人目标进度，调用侧已按完成率降序）存在时，目标进度行下附个人目标明细
+ * （≤TABLE_MAX_ROWS 行成 4 列表：成员/区间累计/目标/完成率，超出退化文本行不截断）与可选「未分配」行。
  * 输入 = { day, sales: salesSummary 返回体, ops: opsSummary 返回体, target: targetProgress 返回体? }；纯函数不感知 HTTP。
  * 投递层降级链（卡片失败→纯文本补发）在 brain/salesReport.js（K41/S55 同款）。
  */
@@ -292,6 +294,18 @@ export function buildSalesDailyCard({ day, sales, ops, target }) {
     elements.push(md(target.scope === 'month'
       ? `🎯 **目标进度**（本月）：本月累计 ${salesMoney(target.doneAmount)} / ${salesMoney(target.targetAmount)}，完成率 ${(target.rate * 100).toFixed(1)}%`
       : `🎯 **目标进度**（${target.start} ~ ${target.end}）：区间累计 ${salesMoney(target.doneAmount)} / ${salesMoney(target.targetAmount)}，完成率 ${(target.rate * 100).toFixed(1)}%，剩余 ${target.daysLeft} 天`))
+    if (target.persons && target.persons.length) {
+      elements.push(md('**个人目标**（区间累计 / 目标，按完成率降序）'))
+      const rows = target.persons.map((p) => [p.name, salesMoney(p.doneAmount), salesMoney(p.targetAmount), `${(p.rate * 100).toFixed(1)}%`])
+      if (rows.length <= TABLE_MAX_ROWS) {
+        elements.push(...table(['成员', '区间累计', '目标', '完成率'], rows, [2, 2, 2, 1]))
+      } else {
+        elements.push(md(rows.map((r) => `· ${r[0]}：${r[1]} / ${r[2]}（${r[3]}）`).join('\n')))
+      }
+      if (target.others && target.others.amount > 0) {
+        elements.push(md(`未分配：${salesMoney(target.others.amount)}（${target.others.count} 单，不在任何个人目标的账号内）`))
+      }
+    }
   }
   if (sales.byProduct && sales.byProduct.length) {
     elements.push({ tag: 'hr' })

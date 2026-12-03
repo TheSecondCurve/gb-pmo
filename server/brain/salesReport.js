@@ -5,9 +5,12 @@
 // v0.99.6（K88）：播报改次日早 09:00 汇总**昨日全天（00:00–24:00）**——销售群报单与运营日报多在 22:50 后发送，
 // 当晚播报必漏晚单；幂等改按「汇总日」判定（scheduler_runs.summary 带 "day"），跨次日不误撞前一日运行记录。
 // 日级幂等——当日已成功播报（scheduler_runs 有 ok 行）不重发，force 可越（S67-5 手动语义）。
+// v0.99.7（K89）：目标表加「目标对象」「包含账号」两列——无对象（或汇总词）的行为总目标行（口径不变），
+// 填成员名的行为个人目标行：按「目标对象 ∪ 包含账号」匹配 sales_records.assistant 逐人算区间累计与完成率
+// （人名与账号名混存的成交归属列由此对齐到人），总目标为周期口径时另列区间内未归属任何个人的「未分配」成交。
 
 import { getSetting } from '../engine/settings.js'
-import { salesSummary, targetProgress } from '../engine/sales.js'
+import { salesSummary, targetProgress, unassignedTargetAmount, targetMatchNames } from '../engine/sales.js'
 import { opsSummary } from '../engine/ops.js'
 import { today, monthStartOf, nextMonthStartOf, addDays } from '../db/time.js'
 import { buildSalesDailyCard } from './bot/cards.js'
@@ -22,9 +25,21 @@ const targetLine = (t) => t.scope === 'month'
   ? `🎯 目标进度（本月）：本月累计 ${fmt(t.doneAmount)} / ${fmt(t.targetAmount)}，完成率 ${ratePct(t.rate)}`
   : `🎯 目标进度（${t.start} ~ ${t.end}）：区间累计 ${fmt(t.doneAmount)} / ${fmt(t.targetAmount)}，完成率 ${ratePct(t.rate)}，剩余 ${t.daysLeft} 天`
 
+/** 「目标对象」填这些汇总词时视同总目标行（留空同义，K89）；其余非空值 = 成员名（个人目标行）。 */
+export const TARGET_TOTAL_ALIASES = ['总计', '全组', '合计', '总目标', '全体', '团队', '整体', '全队']
+
+/** 「包含账号」分隔符（K89）：顿号/逗号/分号/斜杠/竖线/空白。 */
+const ACCOUNT_SPLIT_RE = /[、,，;；/|\s]+/
+
+/** 位表文本格元取值（K89）：v1 字符串 或 分段数组 [{text}] 两种形态都归一为字符串。 */
+const cellText = (v) => (Array.isArray(v)
+  ? v.map((x) => (typeof x === 'string' ? x : String(x?.text ?? ''))).join('')
+  : typeof v === 'string' ? v : '')
+
 /**
  * S83 目标行解析：位表行（bitableListRecords 返回体）→ [{ start, end, amount }]。
  * datetime 格元为 epoch ms，转北京日历日（S19）；缺开始/截止/金额或金额 ≤0 的行跳过（表内空白行不炸）。
+ * v0.99.7（K89）：「目标对象」为成员名的行附 name/accounts（个人目标行）；留空或汇总词 → 总目标行，形态不变。
  */
 export function parseTargetRows(rows) {
   const out = []
@@ -34,10 +49,38 @@ export function parseTargetRows(rows) {
     const end = typeof f['目标截止日期'] === 'number' ? today(f['目标截止日期']) : null
     const amount = Number(f['目标金额'])
     if (!start || !end || !(amount > 0)) continue
-    out.push({ start, end, amount })
+    const parsed = { start, end, amount }
+    const owner = cellText(f['目标对象']).trim()
+    if (owner && !TARGET_TOTAL_ALIASES.includes(owner)) {
+      parsed.name = owner
+      parsed.accounts = [...new Set(cellText(f['包含账号']).split(ACCOUNT_SPLIT_RE).map((s) => s.trim()).filter(Boolean))]
+    }
+    out.push(parsed)
   }
   return out
 }
+
+/** K89：目标行分组——无目标对象（或汇总词）= 总目标行；带成员名 = 个人目标行。 */
+export function splitTargetRows(targets) {
+  const total = []
+  const persons = []
+  for (const t of targets ?? []) (t.name ? persons : total).push(t)
+  return { total, persons }
+}
+
+/** K89：每人取汇总日命中区间里开始日最晚（同始取截止最晚）的一行；区间外不展示；按首次出现顺序。 */
+export function pickPersonTargets(persons, day) {
+  const byName = new Map()
+  for (const t of persons ?? []) {
+    if (!(t.start <= day && day <= t.end)) continue
+    const cur = byName.get(t.name)
+    if (!cur || isLaterTarget(t, cur)) byName.set(t.name, t)
+  }
+  return [...byName.values()]
+}
+
+/** K89：目标匹配集（引擎单一真相源，卡片/播报侧共用）。 */
+export { targetMatchNames as matchNamesOf }
 
 /** 「更新」比较器：开始日更晚者新，同始取截止最晚（S83 区间命中与 v0.99.1 本月降级分母共用）。 */
 const isLaterTarget = (t, best) => !best || t.start > best.start || (t.start === best.start && t.end > best.end)
@@ -60,30 +103,48 @@ export function latestTarget(targets) {
 }
 
 /**
- * S83 目标节装配（K86；v0.99.1 K86 修订）：targetTableId/baseToken 未配置 → 不触网直接省节。
- * 实时读表 → 解析 → 当日命中区间行 → 周期口径（targetProgress，scope='period'）；无命中但有有效行
+ * S83 目标节装配（K86；v0.99.1 K86 修订；v0.99.7 K89）：targetTableId/baseToken 未配置 → 不触网直接省节。
+ * 实时读表 → 解析 → 总目标行：当日命中区间行 → 周期口径（targetProgress，scope='period'）；无命中但有有效行
  * → 本月口径降级（分子 = sales.month 当日自然月累计、分母 = 最近设定目标金额，scope='month'）；
- * 表无有效行 → 省节。读取链任一失败 → { target: null, targetError }——省节不阻塞日报必达（S55）。
+ * 表无有效行 → 省节。个人目标行（K89）：仅汇总日落在其区间内的行逐人算进度，按完成率降序挂到 target.persons；
+ * 总目标为周期口径时另算区间内未归属任何生效个人的成交（金额 > 0 挂 target.others）。
+ * 读取链任一失败 → { target: null, targetError }——省节不阻塞日报必达（S55）。
  */
 async function resolveTarget(db, { feishuCfg, salesCfg, day, sales }) {
   const tableId = String(salesCfg.targetTableId || '').trim()
   if (!tableId || !salesCfg.baseToken) return { target: null }
   try {
-    const rows = parseTargetRows(await feishu.bitableListRecords(feishuCfg, salesCfg.baseToken, tableId))
-    const picked = pickTargetInterval(rows, day)
-    if (picked) return { target: { scope: 'period', ...targetProgress(db, { day, target: picked }) } }
-    const latest = latestTarget(rows)
-    if (!latest) return { target: null }
-    return {
-      target: {
-        scope: 'month',
-        start: monthStartOf(day),
-        end: addDays(nextMonthStartOf(day), -1),
-        targetAmount: latest.amount,
-        doneAmount: sales.month.amount,
-        rate: sales.month.amount / latest.amount,
-      },
+    const { total, persons } = splitTargetRows(parseTargetRows(await feishu.bitableListRecords(feishuCfg, salesCfg.baseToken, tableId)))
+    const picked = pickTargetInterval(total, day)
+    let target = null
+    if (picked) {
+      target = { scope: 'period', ...targetProgress(db, { day, target: picked }) }
+    } else {
+      const latest = latestTarget(total)
+      if (latest) {
+        target = {
+          scope: 'month',
+          start: monthStartOf(day),
+          end: addDays(nextMonthStartOf(day), -1),
+          targetAmount: latest.amount,
+          doneAmount: sales.month.amount,
+          rate: sales.month.amount / latest.amount,
+        }
+      }
     }
+    const active = pickPersonTargets(persons, day)
+    const personProgress = active
+      .map((t) => targetProgress(db, { day, target: t }))
+      .filter(Boolean)
+      .sort((a, b) => b.rate - a.rate || b.doneAmount - a.doneAmount || a.name.localeCompare(b.name, 'zh-CN'))
+    if (target && personProgress.length) {
+      target.persons = personProgress
+      if (target.scope === 'period') {
+        const others = unassignedTargetAmount(db, { day, start: picked.start, exclude: active.flatMap(targetMatchNames) })
+        if (others.amount > 0) target.others = others
+      }
+    }
+    return { target }
   } catch (e) {
     return { target: null, targetError: e.message }
   }
@@ -96,7 +157,15 @@ export function buildSalesReportText({ day, sales, ops, target }) {
     `当日成交 ${sales.today.count} 单，合计 ${fmt(sales.today.amount)}`,
     `本月累计 ${sales.month.count} 单，合计 ${fmt(sales.month.amount)}`,
   ]
-  if (target) lines.push(targetLine(target))
+  if (target) {
+    lines.push(targetLine(target))
+    // K89：个人目标明细（逐行，与卡片同口径）+ 未分配行
+    if (target.persons && target.persons.length) {
+      lines.push('个人目标（区间累计 / 目标）：')
+      for (const p of target.persons) lines.push(`  ${p.name}：${fmt(p.doneAmount)} / ${fmt(p.targetAmount)}，完成率 ${ratePct(p.rate)}`)
+      if (target.others && target.others.amount > 0) lines.push(`  未分配：${fmt(target.others.amount)}（${target.others.count} 单，不在任何个人目标的账号内）`)
+    }
+  }
   if (sales.byProduct && sales.byProduct.length) {
     lines.push('本月产品成交明细：')
     for (const p of sales.byProduct) lines.push(`  ${p.product}：${p.n} 单 ${fmt(p.amount)}`)
