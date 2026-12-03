@@ -5,7 +5,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { setupApp } from './helpers.mjs'
 import { setSetting, getSetting } from '../engine/settings.js'
-import { salesSummary, insertSalesRecord, targetProgress, unassignedTargetAmount } from '../engine/sales.js'
+import { salesSummary, insertSalesRecord, targetProgress, unassignedTargetAmount, excludedTargetAmount } from '../engine/sales.js'
 import { dailySalesReport, buildSalesReportText, parseTargetRows, pickTargetInterval, splitTargetRows, pickPersonTargets, matchNamesOf } from '../brain/salesReport.js'
 import { bitableListRecords } from '../brain/connectors/feishu.js'
 import { buildSalesDailyCard } from '../brain/bot/cards.js'
@@ -471,5 +471,105 @@ describe('S83-8 未分配提示（总目标区间内不属于任何生效个人�
       expect(texts2[0]).toContain('个人目标')
       expect(texts2[0]).not.toContain('未分配')
     } finally { s.restore() }
+  })
+})
+
+// —— v0.99.8（K89 修订）：目标口径例外·产品关键字剔除 ——
+// 样例（报告日 2026-11-29）：小胖匹配集 {小胖, 六六}；张三不在任何个人行 → 未分配；刘润门票为命中关键字的成交
+const seedExclude = () => {
+  ctx.db.prepare('DELETE FROM sales_records').run()
+  const ts = (d) => Date.parse(`${d}T10:00:00+08:00`)
+  const rows = [
+    ['om_83x1', 'T83X1', '2026-11-20', 1000, '小胖', '2026女商私董'],
+    ['om_83x2', 'T83X2', '2026-11-21', 10000, '六六', '刘润年度演讲·套票'], // 命中关键字（个人匹配集内）
+    ['om_83x3', 'T83X3', '2026-11-22', 500, '张三', '刘润年度演讲单日票'], // 命中关键字（未分配）
+    ['om_83x3b', 'T83X3B', '2026-11-22', 300, '张三', '商业下午茶·旁听'], // 未分配、不命中
+    ['om_83x4', 'T83X4', '2026-11-10', 9999, '六六', '刘润年度演讲·套票'], // 区间开始前 → 既不计入也不算剔除
+  ]
+  for (const [mid, no, day, amount, assistant, product] of rows) {
+    insertSalesRecord(ctx.db, { messageId: mid, orderNo: no, dealDay: day, dealTs: ts(day), amount, product, assistant, customerNick: 'c' })
+  }
+}
+const KW_TOTAL = { start: '2026-11-14', end: '2026-12-31', amount: 100000, excludeProducts: ['刘润'] }
+
+describe('S83-9 目标口径例外·产品关键字剔除（v0.99.8，K89 修订）', () => {
+  it('S83-9: parseTargetRows——「不计入产品」切分去重；留空不带该键（形态与 v0.99.7 一致）', () => {
+    expect(parseTargetRows([{ recordId: 'r1', fields: { ...PERIOD, 目标金额: 300000, 不计入产品: ' 刘润、润宇, 刘润 ' } }]))
+      .toEqual([{ start: '2026-11-14', end: '2026-12-31', amount: 300000, excludeProducts: ['刘润', '润宇'] }])
+    expect(parseTargetRows([{ recordId: 'r1', fields: { ...PERIOD, 目标金额: 300000, 不计入产品: '   ' } }]))
+      .toEqual([{ start: '2026-11-14', end: '2026-12-31', amount: 300000 }])
+  })
+
+  it('S83-9: targetProgress 带 excludeProducts——含关键字的成交不计入并回传剔除单数与金额；无关键字返回体不变', () => {
+    seedExclude()
+    const total = targetProgress(ctx.db, { day: D, target: KW_TOTAL })
+    expect(total.doneAmount).toBe(1300) // 1000 + 300；两笔刘润（10000 + 500）剔除，区间前的 9999 不在窗口内
+    expect(total.excludedAmount).toBe(10500)
+    expect(total.excludedCount).toBe(2)
+    const person = targetProgress(ctx.db, { day: D, target: { ...XIAOPANG, amount: 1000, excludeProducts: ['刘润'] } })
+    expect(person.doneAmount).toBe(1000)
+    expect(person.excludedAmount).toBe(10000)
+    expect(person.excludedCount).toBe(1)
+    expect(person.name).toBe('小胖')
+    // 无关键字：返回体与 v0.99.7 逐字段一致（含刘润全额 11800）
+    expect(targetProgress(ctx.db, { day: D, target: { start: '2026-11-14', end: '2026-12-31', amount: 100000 } }))
+      .toEqual({ start: '2026-11-14', end: '2026-12-31', targetAmount: 100000, doneAmount: 11800, rate: 11800 / 100000, daysLeft: 33 })
+    expect(excludedTargetAmount(ctx.db, { day: D, start: '2026-11-14', keywords: ['刘润'] })).toEqual({ amount: 10500, count: 2 })
+    expect(excludedTargetAmount(ctx.db, { day: D, start: '2026-11-14', keywords: [] })).toEqual({ amount: 0, count: 0 })
+  })
+
+  it('S83-9: unassignedTargetAmount 带 excludeProducts——未分配同样剔除，口径与总目标/个人一致', () => {
+    seedExclude()
+    expect(unassignedTargetAmount(ctx.db, { day: D, start: '2026-11-14', exclude: ['小胖', '六六'], excludeProducts: ['刘润'] })).toEqual({ amount: 300, count: 1 })
+    expect(unassignedTargetAmount(ctx.db, { day: D, start: '2026-11-14', exclude: ['小胖', '六六'] })).toEqual({ amount: 800, count: 2 })
+  })
+
+  it('S83-9: 端到端——总目标行填「刘润」：总目标/个人/未分配统一剔除并注明；不填则无注明；本月降级口径不剔除', async () => {
+    seedExclude()
+    setSetting(ctx.db, 'sales', { targetTableId: TARGET_TABLE })
+    const withKw = () => ({ code: 0, data: { items: [
+      { record_id: 'recTotal', fields: { ...PERIOD, 目标金额: 100000, 不计入产品: '刘润' } },
+      { record_id: 'recP1', fields: { ...PERIOD, 目标金额: 1000, 目标对象: '小胖', 包含账号: '六六' } },
+    ], has_more: false } })
+    const s = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', withKw]])
+    try {
+      const cards = []
+      await dailySalesReport(ctx.db, { send: mkSend(cards, []), force: true, day: D })
+      const flat = JSON.stringify(cards[0])
+      expect(flat).toContain('目标口径不含「刘润」：已剔除 2 单 ¥10,500')
+      expect(flat).toContain('区间累计 ¥1,300 / ¥100,000') // 1000 + 300
+      expect(flat).toContain('未分配：¥300（1 单') // 张三 的 500 被剔除
+      const texts = []
+      await dailySalesReport(ctx.db, { send: mkSend([], texts, true), force: true, day: D })
+      expect(texts[0]).toContain('小胖：¥1,000 / ¥1,000，完成率 100.0%') // 个人 1,000 + 未分配 300 = 总目标 1,300
+    } finally { s.restore() }
+
+    // 不填关键字：无注明行，按全额统计
+    const noKw = () => ({ code: 0, data: { items: [
+      { record_id: 'recTotal', fields: { ...PERIOD, 目标金额: 100000 } },
+      { record_id: 'recP1', fields: { ...PERIOD, 目标金额: 1000, 目标对象: '小胖', 包含账号: '六六' } },
+    ], has_more: false } })
+    const s2 = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', noKw]])
+    try {
+      const cards = []
+      await dailySalesReport(ctx.db, { send: mkSend(cards, []), force: true, day: D })
+      const flat = JSON.stringify(cards[0])
+      expect(flat).toContain('区间累计 ¥11,800 / ¥100,000')
+      expect(flat).not.toContain('目标口径不含')
+    } finally { s2.restore() }
+
+    // 本月降级口径（总目标行不在区间）：不剔除、不注明
+    const monthScope = () => ({ code: 0, data: { items: [
+      { record_id: 'recOld', fields: { 目标开始日期: ms('2026-10-01'), 目标截止日期: ms('2026-10-31'), 目标金额: 100000, 不计入产品: '刘润' } },
+      { record_id: 'recP1', fields: { ...PERIOD, 目标金额: 50000, 目标对象: '小胖', 包含账号: '六六' } },
+    ], has_more: false } })
+    const s3 = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', monthScope]])
+    const texts3 = []
+    try {
+      await dailySalesReport(ctx.db, { send: mkSend([], texts3, true), force: true, day: D })
+      expect(texts3[0]).toContain('目标进度（本月）')
+      expect(texts3[0]).toContain('小胖：¥11,000 / ¥50,000') // 1000 + 10000（含刘润，未剔除）
+      expect(texts3[0]).not.toContain('目标口径不含')
+    } finally { s3.restore() }
   })
 })

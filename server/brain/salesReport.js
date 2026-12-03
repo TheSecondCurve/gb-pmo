@@ -55,6 +55,9 @@ export function parseTargetRows(rows) {
       parsed.name = owner
       parsed.accounts = [...new Set(cellText(f['包含账号']).split(ACCOUNT_SPLIT_RE).map((s) => s.trim()).filter(Boolean))]
     }
+    // v0.99.8（K89 修订）：「不计入产品」关键字（写在总目标行；留空不带该键，形态与 v0.99.7 一致）
+    const excludeProducts = [...new Set(cellText(f['不计入产品']).split(ACCOUNT_SPLIT_RE).map((s) => s.trim()).filter(Boolean))]
+    if (excludeProducts.length) parsed.excludeProducts = excludeProducts
     out.push(parsed)
   }
   return out
@@ -117,8 +120,12 @@ async function resolveTarget(db, { feishuCfg, salesCfg, day, sales }) {
     const { total, persons } = splitTargetRows(parseTargetRows(await feishu.bitableListRecords(feishuCfg, salesCfg.baseToken, tableId)))
     const picked = pickTargetInterval(total, day)
     let target = null
+    // v0.99.8（K89 修订）：产品关键字剔除取自当日命中的总目标行；本月降级口径不剔除（总目标行不在区间，不强行对账）
+    const excludeProducts = picked?.excludeProducts ?? []
     if (picked) {
-      target = { scope: 'period', ...targetProgress(db, { day, target: picked }) }
+      const tp = targetProgress(db, { day, target: picked })
+      target = { scope: 'period', ...tp }
+      if (tp.excludedCount > 0) target.excluded = { keywords: excludeProducts, amount: tp.excludedAmount, count: tp.excludedCount }
     } else {
       const latest = latestTarget(total)
       if (latest) {
@@ -134,13 +141,13 @@ async function resolveTarget(db, { feishuCfg, salesCfg, day, sales }) {
     }
     const active = pickPersonTargets(persons, day)
     const personProgress = active
-      .map((t) => targetProgress(db, { day, target: t }))
+      .map((t) => targetProgress(db, { day, target: { ...t, excludeProducts } }))
       .filter(Boolean)
       .sort((a, b) => b.rate - a.rate || b.doneAmount - a.doneAmount || a.name.localeCompare(b.name, 'zh-CN'))
     if (target && personProgress.length) {
       target.persons = personProgress
       if (target.scope === 'period') {
-        const others = unassignedTargetAmount(db, { day, start: picked.start, exclude: active.flatMap(targetMatchNames) })
+        const others = unassignedTargetAmount(db, { day, start: picked.start, exclude: active.flatMap(targetMatchNames), excludeProducts })
         if (others.amount > 0) target.others = others
       }
     }
@@ -159,6 +166,8 @@ export function buildSalesReportText({ day, sales, ops, target }) {
   ]
   if (target) {
     lines.push(targetLine(target))
+    // v0.99.8（K89 修订）：目标口径剔除注明（总目标行「不计入产品」且区间内确有命中时）
+    if (target.excluded) lines.push(`（目标口径不含「${target.excluded.keywords.join('、')}」：已剔除 ${target.excluded.count} 单 ${fmt(target.excluded.amount)}）`)
     // K89：个人目标明细（逐行，与卡片同口径）+ 未分配行
     if (target.persons && target.persons.length) {
       lines.push('个人目标（区间累计 / 目标）：')
