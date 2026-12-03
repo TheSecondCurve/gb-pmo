@@ -123,6 +123,17 @@ export function salesSummary(db, { day = today() } = {}) {
   }
 }
 
+/** LIKE 通配转义（S83-9）：关键字里的 % _ \ 一律视为字面量（配合 ESCAPE '\'）。 */
+const escapeLike = (s) => String(s).replace(/[\\%_]/g, (c) => `\\${c}`)
+
+/** S83-9（v0.99.8，K89 修订）：产品关键字剔除——kws 去重剥空白；orSql = 「product 含任一关键字」，
+ *  notSql = 其否定（拼在 scope 之后）；args 与两段 SQL 一一对应（LIKE 通配转义 + ESCAPE '\'）。空表 = 两段皆空串。 */
+function excludeProductSql(keywords) {
+  const kws = [...new Set((keywords ?? []).map((k) => String(k ?? '').trim()).filter(Boolean))]
+  const orSql = kws.map(() => "product LIKE ? ESCAPE '\\'").join(' OR ')
+  return { kws, args: kws.map((k) => `%${escapeLike(k)}%`), orSql, notSql: orSql ? ` AND NOT (${orSql})` : '' }
+}
+
 /**
  * 目标匹配集（S83-6/S83-7，v0.99.7，K89）：个人目标行 = 目标对象本身 ∪ 包含账号（去重、剥空白）；
  * 总目标行（无目标对象）为空集 = 不过滤。`sales_records.assistant` 同列混有人名（管线报单归发言人）
@@ -145,38 +156,58 @@ export function targetMatchNames(target) {
  * 剩余天数 = 截止 − 当日 + 1（含今日）。无效目标 / 当日不在区间 → null（播报侧整节省略）。
  * v0.99.7（K89）：target 带 name（个人目标行）时按匹配集过滤 assistant，返回体附 name；
  * 无 name 的目标（总目标行/旧形态）不过滤、返回体逐字段不变。
+ * v0.99.8（K89 修订）：target.excludeProducts（产品关键字，取自总目标行「不计入产品」）非空时，
+ * product 含任一关键字的成交不计入区间累计，并回传 excludedAmount / excludedCount（区间内被剔除的金额与单数）。
  */
 export function targetProgress(db, { day = today(), target } = {}) {
   const amount = Number(target?.amount)
   if (!target || !isCalendarDay(target.start) || !isCalendarDay(target.end) || !(amount > 0)) return null
   if (target.start > day || day > target.end) return null
   const names = target.name ? targetMatchNames(target) : []
-  const doneAmount = (names.length
-    ? db.prepare(
-      `SELECT COALESCE(SUM(amount), 0) AS amount FROM sales_records WHERE deal_day >= ? AND deal_day <= ?
-         AND assistant IN (${names.map(() => '?').join(', ')})`
-    ).get(target.start, day, ...names).amount
-    : db.prepare(
-      'SELECT COALESCE(SUM(amount), 0) AS amount FROM sales_records WHERE deal_day >= ? AND deal_day <= ?'
-    ).get(target.start, day).amount)
+  const ex = excludeProductSql(target.excludeProducts)
+  // scope = 区间窗口（+ 个人匹配集）；剔除金额在同一个 scope 内统计（个人只看自己匹配集内被剔除的部分）
+  const scopeSql = 'deal_day >= ? AND deal_day <= ?'
+  const scopeArgs = [target.start, day, ...names]
+  const scope = names.length ? `${scopeSql} AND assistant IN (${names.map(() => '?').join(', ')})` : scopeSql
+  const doneAmount = db.prepare(`SELECT COALESCE(SUM(amount), 0) AS amount FROM sales_records WHERE ${scope}${ex.notSql}`).get(...scopeArgs, ...ex.args).amount
   const out = { start: target.start, end: target.end, targetAmount: amount, doneAmount, rate: doneAmount / amount, daysLeft: dayDiff(day, target.end) + 1 }
   if (target.name) out.name = target.name
+  if (ex.kws.length) {
+    const e = db.prepare(`SELECT COALESCE(SUM(amount), 0) AS amount, COUNT(*) AS n FROM sales_records WHERE ${scope} AND (${ex.orSql})`).get(...scopeArgs, ...ex.args)
+    out.excludedAmount = e.amount
+    out.excludedCount = e.n
+  }
   return out
 }
 
 /**
  * 未分配成交（S83-8，v0.99.7，K89）：总目标区间 [start, day] 内、assistant 不属于任何生效个人匹配集
  * 的金额合计与单数。exclude 为空 = 取区间全部（调用方自行决定是否展示）；start 晚于 day → 0。
+ * v0.99.8：excludeProducts（产品关键字）非空时与总目标/个人同口径剔除。
  */
-export function unassignedTargetAmount(db, { day = today(), start, exclude = [] } = {}) {
+export function unassignedTargetAmount(db, { day = today(), start, exclude = [], excludeProducts = [] } = {}) {
   if (!isCalendarDay(start) || start > day) return { amount: 0, count: 0 }
   const names = [...new Set((exclude ?? []).map((n) => String(n ?? '').trim()).filter(Boolean))]
+  const ex = excludeProductSql(excludeProducts)
   const row = (names.length
     ? db.prepare(
       `SELECT COALESCE(SUM(amount), 0) AS amount, COUNT(*) AS n FROM sales_records WHERE deal_day >= ? AND deal_day <= ?
-         AND assistant NOT IN (${names.map(() => '?').join(', ')})`
-    ).get(start, day, ...names)
-    : db.prepare('SELECT COALESCE(SUM(amount), 0) AS amount, COUNT(*) AS n FROM sales_records WHERE deal_day >= ? AND deal_day <= ?').get(start, day))
+         AND assistant NOT IN (${names.map(() => '?').join(', ')})${ex.notSql}`
+    ).get(start, day, ...names, ...ex.args)
+    : db.prepare(`SELECT COALESCE(SUM(amount), 0) AS amount, COUNT(*) AS n FROM sales_records WHERE deal_day >= ? AND deal_day <= ?${ex.notSql}`).get(start, day, ...ex.args))
+  return { amount: row.amount, count: row.n }
+}
+
+/**
+ * 被剔除成交（S83-9，v0.99.8，K89 修订）：总目标区间 [start, day] 内、product 含任一关键字的金额合计与单数
+ * （任一关键字命中即算）。keywords 为空 / start 晚于 day → 0。匹配对象限定归一后产品名，不匹配备注与客户昵称。
+ */
+export function excludedTargetAmount(db, { day = today(), start, keywords = [] } = {}) {
+  const ex = excludeProductSql(keywords)
+  if (!isCalendarDay(start) || start > day || !ex.kws.length) return { amount: 0, count: 0 }
+  const row = db.prepare(
+    `SELECT COALESCE(SUM(amount), 0) AS amount, COUNT(*) AS n FROM sales_records WHERE deal_day >= ? AND deal_day <= ? AND (${ex.orSql})`
+  ).get(start, day, ...ex.args)
   return { amount: row.amount, count: row.n }
 }
 

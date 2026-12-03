@@ -294,6 +294,10 @@ export function buildSalesDailyCard({ day, sales, ops, target }) {
     elements.push(md(target.scope === 'month'
       ? `🎯 **目标进度**（本月）：本月累计 ${salesMoney(target.doneAmount)} / ${salesMoney(target.targetAmount)}，完成率 ${(target.rate * 100).toFixed(1)}%`
       : `🎯 **目标进度**（${target.start} ~ ${target.end}）：区间累计 ${salesMoney(target.doneAmount)} / ${salesMoney(target.targetAmount)}，完成率 ${(target.rate * 100).toFixed(1)}%，剩余 ${target.daysLeft} 天`))
+    // v0.99.8（K89 修订）：目标口径剔除注明（总目标行「不计入产品」且区间内确有命中时）
+    if (target.excluded) {
+      elements.push(md(`目标口径不含「${target.excluded.keywords.join('、')}」：已剔除 ${target.excluded.count} 单 ${salesMoney(target.excluded.amount)}`))
+    }
     if (target.persons && target.persons.length) {
       elements.push(md('**个人目标**（区间累计 / 目标，按完成率降序）'))
       const rows = target.persons.map((p) => [p.name, salesMoney(p.doneAmount), salesMoney(p.targetAmount), `${(p.rate * 100).toFixed(1)}%`])
