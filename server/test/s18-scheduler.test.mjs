@@ -126,7 +126,7 @@ describe('S18 调度判定（scheduler）', () => {
     expect(initialLastRun(ctx.db, 'report', T(now))).toBe(lastPush)
   })
 
-  it('S18-2/S18-4: 心跳按 cron 触发，改配置下一拍生效；report 冷启动补发', async () => {
+  it('S18-2/S18-4: 心跳按 cron 触发，改配置下一拍生效；report 默认关闭（v0.99.6），启用后冷启动补发', async () => {
     // 独立库（前置：当日无日报推送）。不能复用上一用例的 ctx——它的 dailyReport 会以真实时钟写
     // pushes 行，真实时间晚于本用例假时钟 18:01 时，initialLastRun 锚点会越过 now，补发窗口为空，
     // 测试就变成「每天只在 18:01 前跑得绿」的时间炸弹。
@@ -147,11 +147,15 @@ describe('S18 调度判定（scheduler）', () => {
       },
     })
     try {
-      // 18:01 冷启动：extraction/alerts 锚定 now 不跑；report 锚定今日 00:00 → 18:00 已过 → 补发一次
+      // v0.99.6（K88）：reportEnabled 默认关闭，18:01 冷启动不推个人日报
+      await new Promise((r) => setTimeout(r, 20))
+      expect(runs).toEqual({ extraction: 0, alerts: 0, report: 0 })
+      // 显式启用 reportEnabled 后：report 锚定今日 00:00 → 18:00 已过 → 补发一次
+      setSetting(db, 'scheduler', { reportEnabled: true }, 1)
       await waitFor(() => runs.report === 1)
       expect(runs).toEqual({ extraction: 0, alerts: 0, report: 1 })
       // 改 extractionCron 为每分钟 + 时钟走过一分钟 → 下一拍命中（S18-2 保存即生效）
-      setSetting(db, 'scheduler', { extractionCron: '* * * * *' }, 1)
+      setSetting(db, 'scheduler', { extractionCron: '* * * * *', reportEnabled: true }, 1)
       NOW += 61_000
       await waitFor(() => runs.extraction >= 1)
       expect(runs.extraction).toBeGreaterThanOrEqual(1)
@@ -196,14 +200,14 @@ describe('S18 管理端点（手动对齐 + 调度配置）', () => {
     const s = await authed(ctx.app, cookie, 'GET', '/api/v1/admin/settings')
     expect(s.body.scheduler).toEqual({
       extractionCron: '0 * * * *', alertCron: '*/15 * * * *', reportCron: '0 18 * * *',
-      extractionEnabled: true, alertEnabled: true, reportEnabled: true,
+      extractionEnabled: true, alertEnabled: true, reportEnabled: false, // v0.99.6（K88）：彻底关闭每日 18:00 个人待办推送
       calendarSyncCron: '*/30 * * * *', calendarSyncEnabled: true, // v0.12 新增（S22 项目日历同步）
       backupCron: '30 3 * * *', backupEnabled: true, // v0.35 新增（S34 数据库异地备份，存储未配全时静默跳过）
       digestCron: '0 9 * * 1', digestEnabled: true, // v0.54 新增（S49 每周梳理+老板周报，周级幂等）
       morningCron: '30 9 * * *', morningEnabled: true, // v0.75 新增（S68 每日项目群晨报）
       salesCron: '*/30 * * * *', salesEnabled: false, // v0.94 新增（S79 销售报单抽取，默认 30 分钟，默认关）
-      salesReportCron: '0 20 * * *', salesReportEnabled: false, // v0.94 新增（S79 销售每日汇总播报）
-      salesBitableCron: '45 21 * * *', salesBitableSyncEnabled: true, // v0.99 新增（S84 位表回灌，位表→库每日同步；v0.99.4 默认 21:45）
+      salesReportCron: '0 9 * * *', salesReportEnabled: false, // v0.99.6（K88）：次日早 09:00 汇总昨日 0–24 点
+      salesBitableCron: '45 8 * * *', salesBitableSyncEnabled: true, // v0.99.6（K88）：08:45 赶在 09:00 战报前
     })
 
     const memberPut = await authed(ctx.app, leadCookie, 'PUT', '/api/v1/admin/settings/scheduler', {

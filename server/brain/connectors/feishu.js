@@ -26,32 +26,55 @@ function normalizeText(item) {
   return item.body?.content ? String(item.body.content).slice(0, 2000) : ''
 }
 
-function extractPostText(content) {
-  const out = []
-  for (const lang of Object.values(content || {})) {
-    if (!lang) continue
-    if (lang.title) out.push(lang.title)
-    if (lang.content) {
-      for (const para of lang.content) (para || []).forEach((run) => out.push(run?.text || ''))
+function flattenPostBlock(block) {
+  if (!block || typeof block !== 'object') return []
+  const lines = []
+  const title = typeof block.title === 'string' ? block.title.trim() : ''
+  if (title) lines.push(title)
+  if (Array.isArray(block.content)) {
+    for (const para of block.content) {
+      if (!Array.isArray(para)) continue
+      const line = para.map((run) => (typeof run?.text === 'string' ? run.text : '')).join('')
+      if (line.trim()) lines.push(line)
     }
   }
-  return out.join(' ').slice(0, 2000)
+  return lines
+}
+
+// K88（v0.99.6，S81-7）：飞书 im/v1/messages 返回的 post 为顶层 {title, content, content_v2}（无语言键），
+// 同时兼容多语言包 {zh_cn:{title,content}, en_us:...} 形态；段内 runs 直接拼接、段落间 \n 换行，
+// 与网关 extractMessageText 拍平语义统一，修复顶层 post 被提取为空串且丢失换行的缺陷。
+function extractPostText(content) {
+  if (!content || typeof content !== 'object') return ''
+  if (Array.isArray(content.content)) return flattenPostBlock(content).join('\n').slice(0, 2000)
+  const lines = []
+  for (const lang of Object.values(content)) {
+    if (lang && typeof lang === 'object' && !Array.isArray(lang)) lines.push(...flattenPostBlock(lang))
+  }
+  return lines.join('\n').slice(0, 2000)
 }
 
 /** S80（v0.94.1，K80）：提取消息内图片 image_key——image 消息（body.content.image_key）与
- *  post 富文本内嵌 img 元素（图文混排报单）；其余类型/解析失败返回空数组（不抛错）。 */
+ *  post 富文本内嵌 img 元素（图文混排报单；v0.99.6 同时兼容顶层 content 与多语言包）；其余返回空数组。 */
 export function extractImageKeys(item) {
   const keys = []
+  const collectFromParas = (paras) => {
+    if (!Array.isArray(paras)) return
+    for (const para of paras) {
+      for (const run of Array.isArray(para) ? para : []) {
+        if (run?.tag === 'img' && run.image_key) keys.push(run.image_key)
+      }
+    }
+  }
   try {
     const c = JSON.parse(item.body?.content || '{}')
     if (item.msg_type === 'image' && c.image_key) keys.push(c.image_key)
     if (item.msg_type === 'post') {
-      for (const lang of Object.values(c)) {
-        if (!lang) continue
-        for (const para of lang.content || []) {
-          for (const run of para || []) {
-            if (run?.tag === 'img' && run.image_key) keys.push(run.image_key)
-          }
+      if (Array.isArray(c.content)) {
+        collectFromParas(c.content) // 顶层 post（不重复遍历 content_v2）
+      } else {
+        for (const lang of Object.values(c)) {
+          if (lang && typeof lang === 'object' && !Array.isArray(lang)) collectFromParas(lang.content)
         }
       }
     }

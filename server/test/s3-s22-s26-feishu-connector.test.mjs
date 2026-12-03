@@ -91,12 +91,14 @@ describe('S3 消息拉取（fetchMessages / 文本归一）', () => {
     } finally { restore() }
   })
 
-  it('消息文本归一：text / post（多语言段落）/ interactive / 畸形 JSON 回退原文 / 无 body 空串；sender 缺失归空', async () => {
+  it('消息文本归一：text / post（多语言段落与真实顶层结构均保留换行）/ interactive / 畸形 JSON 回退原文 / 无 body 空串；sender 缺失归空', async () => {
     const { restore } = stubFetch([
       tokenOk,
       ['/im/v1/messages', { code: 0, data: { has_more: false, items: [
         { message_id: 't1', msg_type: 'text', create_time: '5001', sender: { id: 'ou' }, body: { content: '{"text":"纯文本"}' } },
         { message_id: 'p1', msg_type: 'post', create_time: '5002', sender: { id: 'ou' }, body: { content: JSON.stringify({ zh_cn: { title: '标题', content: [[{ text: '段一' }], [{ text: '段' }, { text: '二' }]] }, en_us: { title: '', content: [[{ text: 'EN' }]] } }) } },
+        // S81-7（v0.99.6，K88）：真实飞书 im/v1/messages 的 post 为顶层 {title, content, content_v2}（无语言键），段内 run 直接连接、段落间 \n 换行
+        { message_id: 'p2', msg_type: 'post', create_time: '5002', sender: { id: 'ou' }, body: { content: JSON.stringify({ title: '', content: [[{ tag: 'text', text: '1. ' }, { tag: 'text', text: '日期：12月2日' }], [{ tag: 'text', text: '2. ' }, { tag: 'text', text: '运营账号：小闪' }], [{ tag: 'img', image_key: 'img_top_1' }]], content_v2: [[{ tag: 'text', text: '1. ' }, { tag: 'text', text: '日期：12月2日' }]] }) } },
         { message_id: 'i1', msg_type: 'interactive', create_time: '5003', body: { content: JSON.stringify({ elements: [{ text: { text: '卡片文字' } }, { tag: 'hr' }] }) } },
         { message_id: 'b1', msg_type: 'text', create_time: '5004', sender: { id: 'ou' }, body: { content: '不是JSON' } },
         { message_id: 'n1', msg_type: 'text', create_time: '5005' },
@@ -106,7 +108,9 @@ describe('S3 消息拉取（fetchMessages / 文本归一）', () => {
       const out = await fetchMessages(CFG, { groupKey: 'oc_g' }, '5000')
       const byId = Object.fromEntries(out.messages.map((m) => [m.id, m]))
       expect(byId.t1.text).toBe('纯文本')
-      expect(byId.p1.text).toBe('标题 段一 段 二 EN') // 连接器按 run 粒度空格连接（与网关段落拍平是两套语义）
+      expect(byId.p1.text).toBe('标题\n段一\n段二\nEN') // K88（v0.99.6）：按段落换行、段内 run 直接拼（与网关拍平语义统一）
+      expect(byId.p2.text).toBe('1. 日期：12月2日\n2. 运营账号：小闪') // 真实顶层 post 结构，不重复拼接 content_v2
+      expect(byId.p2.imageKeys).toEqual(['img_top_1']) // 顶层 post 内嵌图同步提取
       expect(byId.i1.text).toBe('卡片文字 hr')
       expect(byId.b1.text).toBe('不是JSON')
       expect(byId.n1.text).toBe('')

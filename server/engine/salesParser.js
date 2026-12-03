@@ -55,9 +55,12 @@ export function normalizeYesNo(raw) {
   return ''
 }
 
-// 金额归一（元）：¥3,500 / 3500元 / 3.5万 / 0.35万 / ¥12,800.00 → number；无法解析返回 null（不猜）
+// 金额归一（元）：¥3,500 / 3500元 / 3.5万 / 0.35万 / ¥12,800.00 → number；先剥括号备注；无法解析返回 null（不猜）
 export function parseAmount(raw) {
-  const s = String(raw ?? '').replace(/[¥￥,，\s元]/gi, '').trim()
+  const s = String(raw ?? '')
+    .replace(/（[^）]*）|\([^)]*\)/g, '')
+    .replace(/[¥￥,，\s元]/gi, '')
+    .trim()
   if (!s) return null
   const m = s.match(/^(\d+(?:\.\d+)?)(万|w|W)?$/)
   if (!m) return null
@@ -147,6 +150,30 @@ const LINE_MATCHERS = Object.entries(FIELD_ALIASES)
   .sort((a, b) => b[0].length - a[0].length)
   .map(([alias, key]) => [new RegExp(`^\\s*${alias}\\s*[:：]\\s*(.*)$`), key, alias])
 
+// 剥离行首有序编号/列表符与加粗星号（容错「1. 成交日期：」「- 成交金额：」「**成交日期**：」）
+function stripFieldLinePrefix(line) {
+  return String(line ?? '')
+    .trim()
+    .replace(/^\*\*|\*\*$/g, '')
+    .replace(/^(?:(?:\d+|[一二三四五六七八九十]+)\s*[.．、）)]\s*|[-•·*]\s*)/, '')
+    .replace(/^\*\*|\*\*$/g, '')
+    .trim()
+}
+
+// 示范/空白模板声明词（S79-9，v0.99.6，K88）：显式说明这是报单模板且缺关键字段时静默忽略
+const SALES_TEMPLATE_DECL_RE = /(?:报单|登记|填写|以下|新的?)模板|示范模板|示例模板|模板如下|按(?:照)?(?:这个|以下)(?:新的?)?模板/
+
+/** S79-9：空白示范模板判定——除示例日期外全部业务实值均空，或显式模板声明且缺关键字段。 */
+export function isBlankSalesTemplate(text, fields, missing) {
+  if (!fields) return false
+  const noSubstance = fields.amount == null
+    && !fields.product && !fields.assistant && !fields.customerNick
+    && !fields.customerName && !fields.customerPhone && !fields.orderNo
+    && !fields.payPlatform && !fields.tradeNo && !fields.voucher && !fields.note
+  if (noSubstance) return true
+  return SALES_TEMPLATE_DECL_RE.test(String(text ?? '')) && (missing?.length ?? 0) > 0
+}
+
 // 报单强信号关键词（S79-3）：驱动 LLM 兜底——收窄到「报单/出单/开单/签单/成交了」类动作词，
 // 裸「成交」不进（「这个月冲 30 万成交目标」是目标讨论不是报单，防闲聊烧 LLM）；S79-8 增「女商入账」。
 const REPORT_HINTS = /报单|出单|开单|签单|成交了|成交一单|成交 1|成交1|女商入账/
@@ -160,8 +187,9 @@ export function looksLikeReport(text) {
 function countFieldLines(text) {
   let n = 0
   for (const line of String(text ?? '').split(/\n/)) {
+    const clean = stripFieldLinePrefix(line)
     for (const [re] of LINE_MATCHERS) {
-      if (re.test(line)) { n++; break }
+      if (re.test(clean)) { n++; break }
     }
   }
   return n
@@ -169,24 +197,26 @@ function countFieldLines(text) {
 
 /**
  * 解析一条模板报单（确定性，无 LLM）。
- * 返回 { matched, fields, missing, fieldLineCount }：
+ * 返回 { matched, fields, missing, fieldLineCount, isTemplate }：
  * - matched：**模板结构命中**（≥2 个「字段名：值」行被识别）——确定性层只认结构不猜关键词
  *   （关键词命中的口语化消息由 brain/salesExtract.js 走 LLM 兜底，判定权交给模型）
  * - fields：归一后的字段（camelCase；dealDay 北京日、amount 元、枚举已归一）
- * - missing：关键字段（orderNo/amount/dealDay）缺失清单——非空则不落账（S79-4）
+ * - missing：关键字段（amount/dealDay）缺失清单——非空则不落账（S79-4）
  * - fieldLineCount：识别出的字段行数
+ * - isTemplate：是否为空白/示范模板（S79-9，静默忽略不报 pending）
  */
 export function parseReport(text, opts = {}) {
   const raw = {}
   for (const line of String(text ?? '').split(/\n/)) {
+    const clean = stripFieldLinePrefix(line)
     for (const [re, key] of LINE_MATCHERS) {
-      const m = line.match(re)
+      const m = clean.match(re)
       if (m) { raw[key] = m[1].trim(); break } // 一行只归第一个（最长别名）字段
     }
   }
   const fieldLineCount = Object.keys(raw).length
   const matched = fieldLineCount >= 2
-  if (!matched) return { matched: false, fields: null, missing: [], fieldLineCount }
+  if (!matched) return { matched: false, fields: null, missing: [], fieldLineCount, isTemplate: false }
 
   const dealDay = raw.dealDate !== undefined ? parseDealDate(raw.dealDate, opts) : null
   const grossAmount = raw.amount !== undefined ? parseAmount(raw.amount) : null
@@ -213,5 +243,6 @@ export function parseReport(text, opts = {}) {
   const missing = []
   if (fields.amount == null) missing.push('成交金额')
   if (!fields.dealDay) missing.push('成交日期')
-  return { matched: true, fields, missing, fieldLineCount }
+  const isTemplate = isBlankSalesTemplate(text, fields, missing)
+  return { matched: true, fields, missing, fieldLineCount, isTemplate }
 }

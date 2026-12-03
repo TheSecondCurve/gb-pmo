@@ -21,14 +21,14 @@ describe('S67 定时任务集中配置', () => {
     const s = await authed(ctx.app, cookie, 'GET', '/api/v1/admin/settings')
     expect(s.body.scheduler).toEqual({
       extractionCron: '0 * * * *', alertCron: '*/15 * * * *', reportCron: '0 18 * * *',
-      extractionEnabled: true, alertEnabled: true, reportEnabled: true,
+      extractionEnabled: true, alertEnabled: true, reportEnabled: false, // v0.99.6（K88）：彻底关闭每日 18:00 个人待办推送
       calendarSyncCron: '*/30 * * * *', calendarSyncEnabled: true,
       backupCron: '30 3 * * *', backupEnabled: true,
       digestCron: '0 9 * * 1', digestEnabled: true,
       morningCron: '30 9 * * *', morningEnabled: true, // v0.75 新增（S68 每日项目群晨报）
       salesCron: '*/30 * * * *', salesEnabled: false, // v0.94 新增（S79 销售报单抽取，默认 30 分钟，默认关）
-      salesReportCron: '0 20 * * *', salesReportEnabled: false, // v0.94 新增（S79 销售每日汇总播报）
-      salesBitableCron: '45 21 * * *', salesBitableSyncEnabled: true, // v0.99 新增（S84 位表回灌，位表→库每日同步；v0.99.4 默认 21:45）
+      salesReportCron: '0 9 * * *', salesReportEnabled: false, // v0.99.6（K88）：次日早 09:00 汇总昨日 0–24 点
+      salesBitableCron: '45 8 * * *', salesBitableSyncEnabled: true, // v0.99.6（K88）：08:45 赶在 09:00 战报前
     })
     // 任务表 10 项，晨报/销售/位表回灌在内
     expect(TASKS.map((t) => t.key)).toEqual(['extraction', 'alerts', 'report', 'calendarSync', 'backup', 'digest', 'morning', 'salesExtraction', 'salesReport', 'salesBitableSync'])
