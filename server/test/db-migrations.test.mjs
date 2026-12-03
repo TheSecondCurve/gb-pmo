@@ -105,4 +105,34 @@ describe('迁移', () => {
     expect(get('oc_recent_ms')).toBe(now - 2 * 86400)
     db.close()
   })
+
+  it('【工程防线】0045 存量 scheduler 升级：关闭 18:00 个人日报 + 销售战报切 09:00 + 位表回灌切 08:45，保留其余配置且幂等（K88，v0.99.6）', () => {
+    const { db } = setupDb()
+    // 模拟线上存量库：曾手动保存过 reportEnabled:true、salesReportCron:22:00、salesBitableCron:21:45、salesEnabled:true
+    db.prepare(
+      `INSERT OR REPLACE INTO settings (key, value, updated_at, updated_by)
+       VALUES ('scheduler', ?, ?, 1)`
+    ).run(JSON.stringify({
+      extractionCron: '*/15 * * * *',
+      reportEnabled: true,
+      salesEnabled: true,
+      salesReportEnabled: true,
+      salesReportCron: '0 22 * * *',
+      salesBitableCron: '45 21 * * *',
+    }), Date.now())
+    db.prepare(`DELETE FROM migrations_meta WHERE name = '0045_scheduler_defaults_v0996.sql'`).run()
+    const applied = migrate(db)
+    expect(applied).toBeGreaterThanOrEqual(1)
+    const saved = JSON.parse(db.prepare(`SELECT value FROM settings WHERE key = 'scheduler'`).get().value)
+    expect(saved.reportEnabled).toBe(false)
+    expect(saved.salesReportCron).toBe('0 9 * * *')
+    expect(saved.salesBitableCron).toBe('45 8 * * *')
+    // 其余线上自定义项原样保留
+    expect(saved.extractionCron).toBe('*/15 * * * *')
+    expect(saved.salesEnabled).toBe(true)
+    expect(saved.salesReportEnabled).toBe(true)
+    // 幂等：重跑不出错不覆盖
+    expect(migrate(db)).toBe(0)
+    db.close()
+  })
 })

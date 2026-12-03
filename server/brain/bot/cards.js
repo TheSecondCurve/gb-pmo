@@ -275,16 +275,17 @@ export function buildInitAssignCard({ proposalId, projectName, rows, warnings = 
 const salesMoney = (n) => `¥${Number(n).toLocaleString('zh-CN', { maximumFractionDigits: 2 })}`
 
 /**
- * S79-5/S81-5/S83 销售每日汇总卡（三节+可选目标行）：①成交（今日/本月+产品明细）②运营动作（S81 各账号
- * 过程指标，空值「-」占位）③对账（日报金额 vs 报单实收，仅差异有行）；今日/本月后可附「🎯 目标进度」行
- * （S83 两形态：周期口径=区间累计+剩余天数，本月口径=本月累计无剩余，v0.99.1）；表无有效行/读取失败不渲染。
- * 绿色 header。
+ * S79-5/S81-5/S83 销售每日汇总卡（三节+可选目标行）：①成交（汇总日/本月+产品明细）②运营动作（S81 各账号
+ * 过程指标，空值「-」占位；触达/互动全空时精简为 4 列，S81-7）③对账（日报金额 vs 报单实收，仅差异有行）；
+ * 汇总日/本月后可附「🎯 目标进度」行（S83 两形态：周期口径=区间累计+剩余天数，本月口径=本月累计无剩余，
+ * v0.99.1）；表无有效行/读取失败不渲染。绿色 header。
+ * v0.99.6（K88）：播报改次日早 09:00 汇总昨日全天，文案用「当日成交/当日运营动作」（不再写「今日」）。
  * 输入 = { day, sales: salesSummary 返回体, ops: opsSummary 返回体, target: targetProgress 返回体? }；纯函数不感知 HTTP。
  * 投递层降级链（卡片失败→纯文本补发）在 brain/salesReport.js（K41/S55 同款）。
  */
 export function buildSalesDailyCard({ day, sales, ops, target }) {
   const elements = [
-    md(`**今日成交 ${sales.today.count} 单，合计 ${salesMoney(sales.today.amount)}**`),
+    md(`**当日成交 ${sales.today.count} 单，合计 ${salesMoney(sales.today.amount)}**`),
     md(`本月累计 **${sales.month.count}** 单，**${salesMoney(sales.month.amount)}**`),
   ]
   if (target) {
@@ -305,22 +306,28 @@ export function buildSalesDailyCard({ day, sales, ops, target }) {
   }
   if (ops && ops.rows && ops.rows.length) {
     elements.push({ tag: 'hr' })
-    elements.push(md('**今日运营动作**'))
+    elements.push(md('**当日运营动作**'))
     const dash = (v) => (v == null ? '-' : String(v))
-    const rows = ops.rows.map((r) => [r.account, dash(r.newFriends), `${dash(r.activeReach)}/${dash(r.passiveReach)}`, dash(r.momentsCount), `${dash(r.activeInteract)}/${dash(r.passiveInteract)}`, String(r.leadCount)])
+    // S81-7（v0.99.6）：触达与互动四项全空（团队已砍掉这 4 项、改精简模板）→ 不渲染全为「-」的两列
+    const compact = ops.rows.every((r) => [r.activeReach, r.passiveReach, r.activeInteract, r.passiveInteract].every((v) => v == null))
+    const rows = compact
+      ? ops.rows.map((r) => [r.account, dash(r.newFriends), dash(r.momentsCount), String(r.leadCount)])
+      : ops.rows.map((r) => [r.account, dash(r.newFriends), `${dash(r.activeReach)}/${dash(r.passiveReach)}`, dash(r.momentsCount), `${dash(r.activeInteract)}/${dash(r.passiveInteract)}`, String(r.leadCount)])
     if (rows.length <= TABLE_MAX_ROWS) {
-      elements.push(...table(['账号', '新好友', '触达(主/被)', '朋友圈', '互动(主/被)', '线索'], rows, [2, 1, 2, 1, 2, 1]))
+      elements.push(...table(compact ? ['账号', '新好友', '朋友圈', '线索'] : ['账号', '新好友', '触达(主/被)', '朋友圈', '互动(主/被)', '线索'], rows, compact ? [3, 1, 1, 1] : [2, 1, 2, 1, 2, 1]))
     } else {
-      elements.push(md(ops.rows.slice(0, TABLE_MAX_ROWS).map((r) => `· ${r.account}：好友${dash(r.newFriends)} 触达${dash(r.activeReach)}/${dash(r.passiveReach)} 线索${r.leadCount}`).join('\n')))
+      elements.push(md(ops.rows.slice(0, TABLE_MAX_ROWS).map((r) => `· ${r.account}：好友${dash(r.newFriends)}${compact ? '' : ` 触达${dash(r.activeReach)}/${dash(r.passiveReach)}`} 线索${r.leadCount}`).join('\n')))
     }
     const t = ops.totals
-    elements.push(md(`合计：新好友 ${t.newFriends ?? 0} · 触达 ${t.activeReach ?? 0}/${t.passiveReach ?? 0} · 线索 ${t.leadCount ?? 0}`))
+    elements.push(md(compact
+      ? `合计：新好友 ${t.newFriends ?? 0} · 朋友圈 ${t.momentsCount ?? 0} · 线索 ${t.leadCount ?? 0}`
+      : `合计：新好友 ${t.newFriends ?? 0} · 触达 ${t.activeReach ?? 0}/${t.passiveReach ?? 0} · 线索 ${t.leadCount ?? 0}`))
   }
   const diffs = (ops?.rows ?? []).filter((r) => r.diff != null && Math.abs(r.diff) >= 0.01)
   if (diffs.length) {
     elements.push(md(`**对账**（日报口径 − 报单实收）`))
     elements.push(md(diffs.map((r) => `${Math.abs(r.diff) < 0.01 ? '✅' : '⚠️'} ${r.account}：日报 ${salesMoney(r.reportedAmount)} / 实收 ${salesMoney(r.actualAmount)}，差 ${salesMoney(Math.abs(r.diff))}`).join('\n')))
   }
-  if (sales.pendingToday > 0) elements.push(md(`⚠️ 今日有 **${sales.pendingToday}** 条报单缺关键字段待补发`))
+  if (sales.pendingToday > 0) elements.push(md(`⚠️ 当日有 **${sales.pendingToday}** 条报单缺关键字段待补发`))
   return card('green', `📊 销售日报 ${day}`, elements)
 }

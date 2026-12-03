@@ -16,14 +16,14 @@ interface SchedulerCfg { [key: string]: string | boolean }
 const TASK_META: { key: string; cronKey: string; enabledKey: string; label: string; desc: string }[] = [
   { key: 'extraction', cronKey: 'extractionCron', enabledKey: 'extractionEnabled', label: '信息更新对齐', desc: '拉取绑定群新消息并抽取沉淀 + 群进展播报（S18/S60）' },
   { key: 'alerts', cronKey: 'alertCron', enabledKey: 'alertEnabled', label: '预警提醒', desc: '逾期/负载/沉默预警巡检 + 纯提醒到期推送（S7/S57）' },
-  { key: 'report', cronKey: 'reportCron', enabledKey: 'reportEnabled', label: '日报提醒', desc: '按人视角日报私信，当日已发不重复（S6）' },
+  { key: 'report', cronKey: 'reportCron', enabledKey: 'reportEnabled', label: '日报提醒', desc: '按人视角日报私信，当日已发不重复（S6；v0.99.6 起默认关闭——每日 18:00 个人待办推送已停用）' },
   { key: 'morning', cronKey: 'morningCron', enabledKey: 'morningEnabled', label: '每日项目群晨报', desc: '项目群推送当日盘面：概况/逾期/近期开工/动态，LLM 综述（S68）' },
   { key: 'calendarSync', cronKey: 'calendarSyncCron', enabledKey: 'calendarSyncEnabled', label: '项目日历同步', desc: '项目日程与飞书日历对账同步（S22，初始化在「外部依赖→飞书」）' },
   { key: 'backup', cronKey: 'backupCron', enabledKey: 'backupEnabled', label: '数据库备份', desc: '异地备份（存储配置在「运维诊断→数据库备份」，未配全自动跳过，S34）' },
   { key: 'digest', cronKey: 'digestCron', enabledKey: 'digestEnabled', label: '每周梳理与周报', desc: '牵头人项目梳理 + 老板周报，周级幂等（S49）' },
   { key: 'salesExtraction', cronKey: 'salesCron', enabledKey: 'salesEnabled', label: '销售报单抽取', desc: '拉报单群消息记账 + 同步多维表格 + 凭证截图归档（群/表坐标在「外部依赖→销售域」，默认关，S79/S80）' },
-  { key: 'salesReport', cronKey: 'salesReportCron', enabledKey: 'salesReportEnabled', label: '销售每日汇总播报', desc: '当日成交汇总卡片推销售群（日级幂等，S79）' },
-  { key: 'salesBitableSync', cronKey: 'salesBitableCron', enabledKey: 'salesBitableSyncEnabled', label: '销售位表回灌', desc: '多维表格手工/迁移成交行同步入库（以位表为准，新增+更新、删行不镜像；幂等可重跑，S84）' },
+  { key: 'salesReport', cronKey: 'salesReportCron', enabledKey: 'salesReportEnabled', label: '销售每日汇总播报', desc: '次日 09:00 汇总昨日全天（0–24 点）成交卡片推销售群（按汇总日幂等，S79）' },
+  { key: 'salesBitableSync', cronKey: 'salesBitableCron', enabledKey: 'salesBitableSyncEnabled', label: '销售位表回灌', desc: '多维表格手工/迁移成交行同步入库（以位表为准，新增+更新、删行不镜像；默认 08:45 赶在 09:00 战报前，幂等可重跑，S84）' },
 ]
 
 /** 手动运行结果一行摘要：晨报/周报类 {results:[...]} 汇总数，其余截断 JSON。 */
