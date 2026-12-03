@@ -5,8 +5,8 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { setupApp } from './helpers.mjs'
 import { setSetting, getSetting } from '../engine/settings.js'
-import { salesSummary, insertSalesRecord, targetProgress } from '../engine/sales.js'
-import { dailySalesReport, buildSalesReportText, parseTargetRows, pickTargetInterval } from '../brain/salesReport.js'
+import { salesSummary, insertSalesRecord, targetProgress, unassignedTargetAmount } from '../engine/sales.js'
+import { dailySalesReport, buildSalesReportText, parseTargetRows, pickTargetInterval, splitTargetRows, pickPersonTargets, matchNamesOf } from '../brain/salesReport.js'
 import { bitableListRecords } from '../brain/connectors/feishu.js'
 import { buildSalesDailyCard } from '../brain/bot/cards.js'
 
@@ -286,5 +286,190 @@ describe('S83-5 配置：默认即生产表 id、可改可空、非法值 400', 
     setSetting(ctx.db, 'sales', { targetTableId: '' }) // 可空 = 关闭目标节
     expect(getSetting(ctx.db, 'sales').targetTableId).toBe('')
     expect(() => setSetting(ctx.db, 'sales', { targetTableId: 123 })).toThrow(/字符串/)
+  })
+})
+
+// —— v0.99.7（K89）：目标表对象维度 / 个人完成率 / 未分配提示 ——
+const ms = (d) => Date.parse(`${d}T00:00:00+08:00`)
+const PERIOD = { 目标开始日期: ms('2026-11-14'), 目标截止日期: ms('2026-12-31') }
+const XIAOPANG = { start: '2026-11-14', end: '2026-12-31', amount: 7000, name: '小胖', accounts: ['六六', '圆圆'] }
+const mkSend = (cards, texts, failCard = false) => ({
+  card: async (c) => { if (failCard) throw new Error('card boom'); cards.push(c) },
+  text: async (t) => texts.push(t),
+})
+const targetRecords = () => ({ code: 0, data: { items: [
+  { record_id: 'recTotal', fields: { ...PERIOD, 目标金额: 300000 } },
+  { record_id: 'recP1', fields: { ...PERIOD, 目标金额: 7000, 目标对象: '小胖', 包含账号: '六六、圆圆' } },
+  { record_id: 'recP2', fields: { ...PERIOD, 目标金额: 50000, 目标对象: '光光' } },
+], has_more: false } })
+
+// 个人口径样例（报告日 2026-11-29）：小胖匹配集 {小胖, 六六, 圆圆}，光光只匹配自身，张三不在任何个人行
+const seedPersons = (withStranger = true) => {
+  ctx.db.prepare('DELETE FROM sales_records').run()
+  const ts = (d) => Date.parse(`${d}T10:00:00+08:00`)
+  const rows = [
+    ['om_83p1', 'T83P1', '2026-11-20', 1000, '小胖'], // 人名（管线报单归发言人）
+    ['om_83p2', 'T83P2', '2026-11-21', 2000, '六六'], // 账号名（位表手工行）
+    ['om_83p3', 'T83P3', '2026-11-22', 4000, '圆圆'], // 账号名
+    ['om_83p4', 'T83P4', '2026-11-10', 9999, '六六'], // 区间开始前 → 不计入
+    ['om_83p5', 'T83P5', '2026-12-15', 8888, '六六'], // 汇总日之后 → 不计入
+    ['om_83p6', 'T83P6', '2026-11-23', 500, '光光'],
+    ['om_83p7', 'T83P7', '2026-11-24', 300, '张三'], // 不在任何个人目标 → 未分配
+  ]
+  for (const [mid, no, day, amount, assistant] of rows) {
+    if (!withStranger && assistant === '张三') continue
+    insertSalesRecord(ctx.db, { messageId: mid, orderNo: no, dealDay: day, dealTs: ts(day), amount, product: '2026女商私董', assistant, customerNick: 'c' })
+  }
+}
+
+describe('S83-6 目标表对象维度：「目标对象」/「包含账号」解析与分组（v0.99.7，K89）', () => {
+  it('S83-6: parseTargetRows——无新列与汇总词行返回不变；成员名行带 name；包含账号多分隔符切分去重、留空为空集', () => {
+    const base = { ...PERIOD, 目标金额: 300000 }
+    const plain = { start: '2026-11-14', end: '2026-12-31', amount: 300000 }
+    expect(parseTargetRows([{ recordId: 'r1', fields: base }])).toEqual([plain]) // 无新列：与 v0.99.6 逐字段一致
+    expect(parseTargetRows([{ recordId: 'r1', fields: { ...base, 目标对象: ' 总计 ' } }])).toEqual([plain]) // 汇总词 = 总目标行
+    expect(parseTargetRows([{ recordId: 'r1', fields: { ...base, 目标对象: '全组', 包含账号: '六六' } }])).toEqual([plain]) // 汇总词行的包含账号无意义（忽略）
+    expect(parseTargetRows([{ recordId: 'r1', fields: { ...base, 目标对象: '   ' } }])).toEqual([plain]) // 纯空白对象 = 总目标行
+    expect(parseTargetRows([{ recordId: 'r2', fields: { ...PERIOD, 目标金额: 150000, 目标对象: '小胖', 包含账号: '六六、圆圆,乐乐；洋洋 六六' } }]))
+      .toEqual([{ start: '2026-11-14', end: '2026-12-31', amount: 150000, name: '小胖', accounts: ['六六', '圆圆', '乐乐', '洋洋'] }])
+    expect(parseTargetRows([{ recordId: 'r3', fields: { ...PERIOD, 目标金额: 50000, 目标对象: '光光' } }]))
+      .toEqual([{ start: '2026-11-14', end: '2026-12-31', amount: 50000, name: '光光', accounts: [] }]) // 留空 = 空集（只按目标对象匹配）
+  })
+
+  it('S83-6: splitTargetRows——总目标行与个人行分组；matchNamesOf = 目标对象 ∪ 包含账号去重', () => {
+    const rows = parseTargetRows([
+      { recordId: 'r1', fields: { ...PERIOD, 目标金额: 300000 } },
+      { recordId: 'r2', fields: { ...PERIOD, 目标金额: 150000, 目标对象: '小胖', 包含账号: '六六、小胖、圆圆' } },
+      { recordId: 'r3', fields: { ...PERIOD, 目标金额: 50000, 目标对象: '光光' } },
+    ])
+    const { total, persons } = splitTargetRows(rows)
+    expect(total).toEqual([rows[0]])
+    expect(persons).toEqual([rows[1], rows[2]])
+    expect(matchNamesOf(rows[1])).toEqual(['小胖', '六六', '圆圆']) // 去重，目标对象在前
+    expect(matchNamesOf(rows[2])).toEqual(['光光'])
+    expect(matchNamesOf(rows[0])).toEqual([]) // 总目标行无匹配集（恒取全表）
+    expect(splitTargetRows(null)).toEqual({ total: [], persons: [] })
+  })
+
+  it('S83-6: pickPersonTargets——每人取开始日最晚（同始取截止最晚）的命中行；区间外不展示；保持首次出现顺序', () => {
+    const rows = parseTargetRows([
+      { recordId: 'r1', fields: { 目标开始日期: ms('2026-10-01'), 目标截止日期: ms('2026-11-30'), 目标金额: 1, 目标对象: '小胖' } },
+      { recordId: 'r2', fields: { ...PERIOD, 目标金额: 2, 目标对象: '小胖' } }, // 开始日更晚 → 胜出
+      { recordId: 'r3', fields: { 目标开始日期: ms('2026-11-14'), 目标截止日期: ms('2026-12-15'), 目标金额: 3, 目标对象: '光光' } },
+      { recordId: 'r4', fields: { ...PERIOD, 目标金额: 4, 目标对象: '光光' } }, // 同始取截止最晚 → 胜出
+      { recordId: 'r5', fields: { 目标开始日期: ms('2027-01-01'), 目标截止日期: ms('2027-01-31'), 目标金额: 5, 目标对象: '典典' } }, // 汇总日不在区间 → 不展示
+    ])
+    const picked = pickPersonTargets(rows, D)
+    expect(picked.map((t) => t.name)).toEqual(['小胖', '光光'])
+    expect(picked.map((t) => t.amount)).toEqual([2, 4])
+    expect(pickPersonTargets([], D)).toEqual([])
+    expect(pickPersonTargets(null, D)).toEqual([])
+  })
+})
+
+describe('S83-7 个人完成率（匹配集 = 目标对象 ∪ 包含账号，v0.99.7，K89）', () => {
+  it('S83-7: targetProgress 带个人目标——人名与账号名的成交都计入；区间外不计；完成率可超 100%；无 name 的目标返回体不变', () => {
+    seedPersons()
+    expect(targetProgress(ctx.db, { day: D, target: XIAOPANG }))
+      .toEqual({ name: '小胖', start: '2026-11-14', end: '2026-12-31', targetAmount: 7000, doneAmount: 7000, rate: 1, daysLeft: 33 }) // 1000+2000+4000；区间前 9999、汇总日后 8888 不计
+    expect(targetProgress(ctx.db, { day: D, target: { ...XIAOPANG, amount: 5000 } }).rate).toBe(1.4) // 超 100% 不截断
+    expect(targetProgress(ctx.db, { day: D, target: { start: '2026-11-14', end: '2026-12-31', amount: 1000, name: '光光', accounts: [] } }).doneAmount).toBe(500) // 包含账号留空 = 只匹配自身
+    // 无 name 的目标（总目标/旧形态）：返回体与 v0.99.6 逐字段一致，恒取全表
+    expect(targetProgress(ctx.db, { day: D, target: { start: '2026-11-14', end: '2026-12-31', amount: 300000 } }))
+      .toEqual({ start: '2026-11-14', end: '2026-12-31', targetAmount: 300000, doneAmount: 7800, rate: 7800 / 300000, daysLeft: 33 })
+    expect(targetProgress(ctx.db, { day: '2026-11-01', target: XIAOPANG })).toBeNull() // 汇总日不在该人区间 → null
+  })
+
+  it('S83-7: 端到端——卡片含个人目标明细（按完成率降序）；降级文本逐行同口径', async () => {
+    seedPersons()
+    setSetting(ctx.db, 'sales', { targetTableId: TARGET_TABLE })
+    const s = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', targetRecords]])
+    try {
+      const cards = []; const texts = []
+      const r = await dailySalesReport(ctx.db, { send: mkSend(cards, texts), force: true, day: D })
+      expect(r.pushed).toBe(true)
+      const flat = JSON.stringify(cards[0])
+      expect(flat).toContain('**个人目标**')
+      expect(flat).toContain('小胖'); expect(flat).toContain('7,000'); expect(flat).toContain('100.0%') // 7000/7000
+      expect(flat).toContain('光光'); expect(flat).toContain('50,000'); expect(flat).toContain('1.0%') // 500/50000
+      expect(flat.indexOf('小胖')).toBeLessThan(flat.indexOf('光光')) // 按完成率降序
+      expect(flat).toContain('7,800') // 总目标行仍是全表区间累计（不等于个人相加）
+      const texts2 = []
+      const r2 = await dailySalesReport(ctx.db, { send: mkSend([], texts2, true), force: true, day: D })
+      expect(r2.degraded).toBe(true)
+      expect(texts2[0]).toContain('个人目标')
+      expect(texts2[0]).toContain('小胖：¥7,000 / ¥7,000，完成率 100.0%')
+      expect(texts2[0]).toContain('光光：¥500 / ¥50,000，完成率 1.0%')
+    } finally { s.restore() }
+  })
+
+  it('S83-7: 汇总日不在任何个人行区间 → 不渲染个人节，总目标行照常', async () => {
+    seedPersons()
+    setSetting(ctx.db, 'sales', { targetTableId: TARGET_TABLE })
+    const records = { code: 0, data: { items: [
+      { record_id: 'recTotal', fields: { ...PERIOD, 目标金额: 300000 } },
+      { record_id: 'recP1', fields: { 目标开始日期: ms('2027-01-01'), 目标截止日期: ms('2027-01-31'), 目标金额: 20000, 目标对象: '小胖', 包含账号: '六六' } },
+    ], has_more: false } }
+    const s = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', () => records]])
+    try {
+      const cards = []
+      await dailySalesReport(ctx.db, { send: mkSend(cards, []), force: true, day: D })
+      const flat = JSON.stringify(cards[0])
+      expect(flat).toContain('目标进度')
+      expect(flat).toContain('7,800')
+      expect(flat).not.toContain('个人目标')
+    } finally { s.restore() }
+  })
+})
+
+describe('S83-8 未分配提示（总目标区间内不属于任何生效个人匹配集的成交，v0.99.7，K89）', () => {
+  it('S83-8: unassignedTargetAmount——排除集外成交的金额与单数；排除集为空取区间全部；区间起点生效', () => {
+    seedPersons()
+    expect(unassignedTargetAmount(ctx.db, { day: D, start: '2026-11-14', exclude: ['小胖', '六六', '圆圆', '光光'] })).toEqual({ amount: 300, count: 1 }) // 仅张三
+    expect(unassignedTargetAmount(ctx.db, { day: D, start: '2026-11-14', exclude: [] })).toEqual({ amount: 7800, count: 5 }) // 区间内全部（区间前 9999、汇总日后 8888 不计）
+    expect(unassignedTargetAmount(ctx.db, { day: D, start: '2026-11-24', exclude: [] })).toEqual({ amount: 300, count: 1 })
+  })
+
+  it('S83-8: 端到端——周期口径下列「未分配」行且 个人合计 + 未分配 = 总目标区间累计；本月降级口径列个人不列未分配', async () => {
+    seedPersons()
+    setSetting(ctx.db, 'sales', { targetTableId: TARGET_TABLE })
+    const s = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', targetRecords]])
+    const texts = []
+    try {
+      await dailySalesReport(ctx.db, { send: mkSend([], texts, true), force: true, day: D })
+      expect(texts[0]).toContain('未分配：¥300（1 单')
+      expect(texts[0]).toContain('7,800') // 个人 7,000 + 500 + 未分配 300 = 总目标区间累计 7,800
+    } finally { s.restore() }
+
+    ctx.db.prepare('DELETE FROM sales_records').run()
+    insertSalesRecord(ctx.db, { messageId: 'om_83q', orderNo: 'T83Q', dealDay: '2027-01-10', dealTs: Date.parse('2027-01-10T10:00:00+08:00'), amount: 12345, product: '2026女商私董', assistant: '小胖', customerNick: 'c' })
+    const monthOnly = { code: 0, data: { items: [
+      { record_id: 'recOld', fields: { 目标开始日期: ms('2026-10-01'), 目标截止日期: ms('2026-10-31'), 目标金额: 100000 } }, // 总目标行不在区间 → 本月降级
+      { record_id: 'recP1', fields: { 目标开始日期: ms('2027-01-01'), 目标截止日期: ms('2027-01-31'), 目标金额: 20000, 目标对象: '小胖', 包含账号: '六六' } },
+    ], has_more: false } }
+    const s2 = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', () => monthOnly]])
+    const texts2 = []
+    try {
+      await dailySalesReport(ctx.db, { send: mkSend([], texts2, true), force: true, day: '2027-01-15' })
+      expect(texts2[0]).toContain('目标进度（本月）')
+      expect(texts2[0]).toContain('小胖：¥12,345 / ¥20,000，完成率 61.7%')
+      expect(texts2[0]).not.toContain('未分配')
+    } finally { s2.restore() }
+  })
+
+  it('S83-8: 未分配金额为 0 → 卡片与降级文本均不列未分配行', async () => {
+    seedPersons(false)
+    setSetting(ctx.db, 'sales', { targetTableId: TARGET_TABLE })
+    const s = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', targetRecords]])
+    try {
+      const cards = []; const texts = []
+      await dailySalesReport(ctx.db, { send: mkSend(cards, texts), force: true, day: D })
+      expect(JSON.stringify(cards[0])).toContain('**个人目标**')
+      expect(JSON.stringify(cards[0])).not.toContain('未分配')
+      const texts2 = []
+      await dailySalesReport(ctx.db, { send: mkSend([], texts2, true), force: true, day: D })
+      expect(texts2[0]).toContain('个人目标')
+      expect(texts2[0]).not.toContain('未分配')
+    } finally { s.restore() }
   })
 })
