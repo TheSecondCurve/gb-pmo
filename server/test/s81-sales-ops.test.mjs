@@ -3,8 +3,9 @@
 // fetch 注桩走真实请求构造路径（S78/S79 同款）；不 mock 数据库。
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { setupApp } from './helpers.mjs'
+import { scriptedLlm } from './bot-kit.mjs'
 import { setSetting } from '../engine/settings.js'
-import { parseLeadsMessage, parseLeadLine, parseCount, looksLikeLeadsMessage } from '../engine/opsParser.js'
+import { parseLeadsMessage, parseLeadLine, parseCount, looksLikeLeadsMessage, parseOpsReports } from '../engine/opsParser.js'
 import { insertLeadIfAbsent, opsSummary, syncAssistantsFromMembers, learnAssistantBinding, resolveAssistantByOpenId, listOpsPending } from '../engine/ops.js'
 import { runSalesExtraction } from '../brain/salesExtract.js'
 import { buildSalesDailyCard, } from '../brain/bot/cards.js'
@@ -224,12 +225,12 @@ describe('S81-5 汇总与对账 + 播报三节', () => {
     const card = buildSalesDailyCard({ day: '2026-11-19', sales, ops: o })
     const flat = JSON.stringify(card)
     expect(card.header.title.content).toContain('销售日报 2026-11-19')
-    expect(flat).toContain('今日运营动作')
+    expect(flat).toContain('当日运营动作')
     expect(flat).toContain('漫漫')
     expect(flat).toContain('对账')
     expect(flat).toContain('1,700')
     const text = buildSalesReportText({ day: '2026-11-19', sales, ops: o })
-    expect(text).toContain('今日运营动作')
+    expect(text).toContain('当日运营动作')
     expect(text).toContain('漫漫：好友5 触达32/18 朋友圈3 线索')
     expect(text).toContain('差 ¥1,700')
   })
@@ -292,5 +293,179 @@ describe('S81-6 表格同步（upsert + insert-only）', () => {
     expect(f.微信名).toBe('王姐')
     expect(typeof f.记录日期).toBe('number')
     void toOpsFields
+  })
+})
+
+describe('S81-7 运营日报宽容解析兜底与入库优先（v0.99.6，K88）', () => {
+  it('S81-7: 行首序号 / 数字括号注记与约数 / HTML <p> 粘贴 / 一消息多账号拆分', () => {
+    // 数字容错：括号注释 + 左右/约
+    expect(parseCount('6（其中3个为实习生候选人）')).toBe(6)
+    expect(parseCount('20左右')).toBe(20)
+    expect(parseCount('15 左右')).toBe(15)
+    expect(parseCount('约12人')).toBe(12)
+    expect(parseCount('abc')).toBeNull()
+
+    // 线上实证（2026-12-02 23:03 小胖一条消息发 4 个小号）
+    const multi4 = `1. 日期：12.2
+2. 运营账号：六六
+3. 当日销售总金额：50000
+4. 销售产品：创始私董
+5. 新增好友：0
+6. 被动触达用户：3
+7. 主动触达用户：2
+8. 用户线索（微信名、微信号、意向产品、来源渠道）：
+9. 朋友圈数量：3
+10. 被点赞评论互动：7
+11. 主动点赞评论互动：3
+
+1. 日期：12.2
+2. 运营账号：圆圆
+3. 当日销售总金额：900
+4. 销售产品：创始私董amier产品分成
+5. 新增好友：0
+6. 被动触达用户：3
+7. 主动触达用户：1
+8. 用户线索（微信名、微信号、意向产品、来源渠道）：
+9. 朋友圈数量：1
+10. 被点赞评论互动：0
+11. 主动点赞评论互动：2
+
+1. 日期：12.2
+2. 运营账号：乐乐
+3. 当日销售总金额：0
+4. 销售产品：
+5. 新增好友：0
+9. 朋友圈数量：1
+
+1. 日期：12.2
+2. 运营账号：洋洋
+3. 当日销售总金额：0
+5. 新增好友：0
+9. 朋友圈数量：1
+
+销售目标15万，已完成58656`
+    const p4 = parseOpsReports(multi4, { today: '2026-12-03' })
+    expect(p4.matched).toBe(true)
+    expect(p4.isTemplate).toBe(false)
+    expect(p4.reports).toHaveLength(4)
+    expect(p4.reports.map((r) => [r.fields.account, r.fields.reportedAmount, r.fields.momentsCount])).toEqual([
+      ['六六', 50000, 3],
+      ['圆圆', 900, 1],
+      ['乐乐', 0, 1],
+      ['洋洋', 0, 1],
+    ])
+
+    // 线上实证（2026-12-01 23:37 带 <p> HTML 粘贴 + 线索区块）
+    const htmlOps = '<p>1. 日期：12.1</p><p>2. 运营账号：圆圆</p><p>3. 当日销售总金额：0</p><p>8. 用户线索（微信名、微信号、意向产品、来源渠道）：</p><p>Better茜，WX1997624，深圳下午茶，也有好友渠道未知</p><p>9. 朋友圈数量：2</p>'
+    const pHtml = parseOpsReports(htmlOps, { today: '2026-12-03' })
+    expect(pHtml.matched).toBe(true)
+    expect(pHtml.reports).toHaveLength(1)
+    expect(pHtml.reports[0].fields).toMatchObject({ day: '2026-12-01', account: '圆圆', momentsCount: 2 })
+    expect(pHtml.reports[0].leads).toHaveLength(1)
+    expect(pHtml.reports[0].leads[0].wechatName).toBe('Better茜')
+    // 微信号走 parseLeadLine 既有归一（剥 wx/vx 前缀作去重键）——既有口径，非本次改动范围
+    expect(pHtml.reports[0].leads[0].wechatId).toBe('1997624')
+  })
+
+  it('S81-7: 端到端——登登 post 顶层结构 7 项新模板分两条不互盖 / 多账号全入库 / 示范模板忽略 / 未来日期拦截 / 口语 LLM 兜底', async () => {
+    const db = ctx.db
+    db.prepare('DELETE FROM ops_reports').run()
+    db.prepare('DELETE FROM ops_leads').run()
+    db.prepare('DELETE FROM sales_messages').run()
+    db.prepare('DELETE FROM sales_records').run()
+    setSetting(db, 'sales', { chatId: 'oc_s81_7', baseToken: 'base_s81_7', tableId: 'tbl_s81_7', opsTableId: '', leadsTableId: '', targetTableId: '' })
+    syncAssistantsFromMembers(db, [
+      { openId: 'ou_deng', name: '登登' },
+      { openId: 'ou_pang', name: '小胖' },
+      { openId: 'ou_qiu', name: '气球' },
+    ])
+
+    // 昨晚登登 23:19 / 23:20 真实飞书 post 顶层结构（新 7 项模板，分两条发小闪与大发）
+    const postMsg = (id, lines, sec, sender) => ({
+      message_id: id, msg_type: 'post', create_time: String(sec), sender: { id: sender },
+      body: { content: JSON.stringify({ title: '', content: lines.map((l) => [{ tag: 'text', text: l }]) }) },
+    })
+    const dengTemplate = `从明天起，咱们的运营日报按照这个新的模板写，减少了一些项目
+
+**【助手号运营数据每日汇报模板】**
+
+1. 日期：
+2. 运营账号：
+3. 当日销售总金额：
+4. 销售产品：
+5. 新增好友：
+6. 用户线索（微信名、微信号、意向产品、来源渠道）：
+  a. 
+  b. 
+  c. 
+7. 朋友圈数量：`
+
+    const { llm } = scriptedLlm(JSON.stringify({
+      isOpsReport: true,
+      reports: [
+        { day: '2026-12-02', account: '小光', reportedAmount: 0, newFriends: 3, momentsCount: 2, leads: [] },
+      ],
+    }))
+
+    const items = [
+      // 1. 登登示范模板 → 静默忽略，零报错零线索
+      msg('om_817_tpl', dengTemplate, 60001, 'ou_deng'),
+      // 2. 登登 7 项新模板 post（小闪 + 括号注记）
+      postMsg('om_817_xs', [
+        '1. 日期：12月2日',
+        '2. 运营账号：小闪',
+        '3. 当日销售总金额：0',
+        '4. 销售产品：',
+        '5. 新增好友：6（其中3个为实习生候选人）',
+        '6. 用户线索（微信名、微信号、意向产品、来源渠道）：',
+        '7. 朋友圈数量：3',
+      ], 60002, 'ou_deng'),
+      // 3. 登登 7 项新模板 post（大发）——同发言人，保留小号名，不得覆盖小闪
+      postMsg('om_817_df', [
+        '1. 日期：12月2日',
+        '2. 运营账号：大发',
+        '3. 当日销售总金额：0',
+        '4. 销售产品：',
+        '5. 新增好友：8',
+        '6. 用户线索（微信名、微信号、意向产品、来源渠道）：',
+        '7. 朋友圈数量：2',
+      ], 60003, 'ou_deng'),
+      // 4. 气球一条消息发 2 个号（漫漫 + 糖糖）
+      msg('om_817_qiu', `1. 日期：12.2\n2. 运营账号：漫漫\n3. 当日销售总金额：0\n5. 新增好友：7\n9. 朋友圈数量：2\n\n1. 日期：12.2\n2. 运营账号：糖糖\n3. 当日销售总金额：0\n5. 新增好友：2\n9. 朋友圈数量：2`, 60004, 'ou_qiu'),
+      // 5. 未来日期运营日报 → 拦截提醒不入库
+      msg('om_817_fut', `1. 日期：12.12\n2. 运营账号：真实\n3. 当日销售总金额：0\n5. 新增好友：1\n7. 朋友圈数量：2`, 60005, 'ou_pang'),
+      // 6. 非模板口语运营日报 → LLM 兜底入库
+      msg('om_817_oral', '汇报一下12月2日运营数据：小光号今天新增好友3个，发了2条朋友圈，暂未出单', 60006, 'ou_pang'),
+    ]
+    const s = stubFetch([TOKEN_OK, ['/im/v1/messages', () => ({ code: 0, data: { has_more: false, items } })]])
+    const sent = []
+    try {
+      const r = await runSalesExtraction(db, { llm, send: (t) => sent.push(t), today: '2026-12-03' })
+      expect(r.opsReports).toBe(5) // 小闪 + 大发 + 漫漫 + 糖糖 + 口语小光
+      expect(r.pending).toBe(1) // 未来日期 12.12 被拦
+      expect(r.leads).toBe(0) // 示范模板里的 a./b./c. 不产假线索
+      expect(sent.some((t) => t.includes('2026-12-12') && t.includes('未来日期'))).toBe(true)
+      expect(sent.some((t) => t.includes('缺关键字段'))).toBe(false) // 示范模板不报缺日期
+
+      const rows = db.prepare("SELECT account, new_friends, moments_count FROM ops_reports WHERE day = '2026-12-02' ORDER BY account").all()
+      expect(rows).toEqual([
+        { account: '大发', new_friends: 8, moments_count: 2 },
+        { account: '小光', new_friends: 3, moments_count: 2 },
+        { account: '小闪', new_friends: 6, moments_count: 3 },
+        { account: '漫漫', new_friends: 7, moments_count: 2 },
+        { account: '糖糖', new_friends: 2, moments_count: 2 },
+      ])
+
+      // 精简 7 项（触达/互动全空）时卡片自动精简为 4 列（不渲染触达/互动列）
+      const o = opsSummary(db, { day: '2026-12-02' })
+      const sales = { day: '2026-12-02', today: { count: 0, amount: 0 }, month: { count: 0, amount: 0 }, byProduct: [], byAssistant: [], pendingToday: 0 }
+      const card = buildSalesDailyCard({ day: '2026-12-02', sales, ops: o })
+      const flat = JSON.stringify(card)
+      expect(flat).toContain('当日运营动作')
+      expect(flat).toContain('小闪')
+      expect(flat).toContain('大发')
+      expect(flat).not.toContain('触达(主/被)')
+      expect(flat).not.toContain('互动(主/被)')
+    } finally { s.restore() }
   })
 })

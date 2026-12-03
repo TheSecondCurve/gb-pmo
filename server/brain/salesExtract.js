@@ -7,7 +7,10 @@
 import { getSetting } from '../engine/settings.js'
 import { getLlm, parseJsonLoose } from './llm.js'
 import { parseReport, looksLikeReport, normalizeAssistant, normalizeProduct, normalizePayPlatform, normalizeYesNo, parseAmount, parseDealDate, resolveBookingAmount } from '../engine/salesParser.js'
-import { parseOpsReport, looksLikeOpsReport, looksLikeLeadsMessage, parseLeadsMessage } from '../engine/opsParser.js'
+import {
+  parseOpsReports, looksLikeOpsReport, looksLikeOpsSignal, isOpsTemplateDecl, finalizeOpsReport,
+  looksLikeLeadsMessage, parseLeadsMessage, parseCount,
+} from '../engine/opsParser.js'
 import {
   recordSalesMessage, updateSalesMessageStatus, salesCursor,
   findSalesDuplicate, insertSalesRecord, attachVoucher,
@@ -83,12 +86,49 @@ async function llmLeadsFallback(llm, text) {
   }))
 }
 
+/** LLM 兜底（S81-7，v0.99.6）：口语/非模板运营日报 → JSON（一条消息可含多份多账号），结果回 opsParser 同一套归一校验。
+ *  返回日报对象数组（空数组=非运营日报）；示范模板与未来日期标记由 finalizeOpsReport 统一判定。 */
+async function llmOpsFallback(llm, text, { today: todayStr }) {
+  const sys = [
+    '你是销售群运营日报解析器。用户消息是运营助手的当日运营数据汇报（可能不按模板、口语化，一条消息可含多个账号的多份汇报）。',
+    '提取并以 JSON 返回：{"reports":[{"day":"YYYY-MM-DD 或 12月2日 等原样","account":"","reportedAmount":"当日销售总金额原样数字，无则空串",',
+    '"products":"","newFriends":"","passiveReach":"","activeReach":"","momentsCount":"","passiveInteract":"","activeInteract":"",',
+    '"leads":[{"wechatName":"","wechatId":"","intentProduct":"","sourceChannel":""}]}]}。',
+    '日期认不出则留空字符串；数字只填数值不带单位；一条消息含多个账号时每个账号一份。消息里没有运营数据则返回 {"reports":[]}。只回 JSON。',
+  ].join('\n')
+  const raw = await llm.complete([{ role: 'system', content: sys }, { role: 'user', content: text }], { json: true })
+  const parsed = parseJsonLoose(raw)
+  if (!Array.isArray(parsed?.reports)) return []
+  const count = (v) => (v == null || v === '' ? null : parseCount(String(v)))
+  const templateDecl = isOpsTemplateDecl(text)
+  return parsed.reports
+    .filter((x) => x && typeof x === 'object')
+    .map((x) => finalizeOpsReport({
+      day: x.day ? parseDealDate(String(x.day), { today: todayStr }) : null,
+      account: normalizeAssistant(x.account),
+      reportedAmount: x.reportedAmount != null && x.reportedAmount !== '' ? parseAmount(String(x.reportedAmount)) : null,
+      products: String(x.products ?? '').trim(),
+      newFriends: count(x.newFriends),
+      passiveReach: count(x.passiveReach),
+      activeReach: count(x.activeReach),
+      momentsCount: count(x.momentsCount),
+      passiveInteract: count(x.passiveInteract),
+      activeInteract: count(x.activeInteract),
+    }, (Array.isArray(x.leads) ? x.leads : []).filter((l) => l && typeof l === 'object').map((l) => ({
+      wechatName: String(l.wechatName ?? '').trim().slice(0, 60),
+      wechatId: String(l.wechatId ?? '').trim().slice(0, 60),
+      intentProduct: String(l.intentProduct ?? '').trim().slice(0, 80),
+      sourceChannel: String(l.sourceChannel ?? '').trim().slice(0, 60),
+    })).filter((l) => l.wechatName || l.wechatId), { today: todayStr, templateDecl }))
+}
+
 /**
  * 定时/手动触发入口（调度器 / POST /api/v1/sales/trigger）。
- * opts.send 注入回执发送（测试收集；缺省走 feishu.sendText）；opts.fetchMessages 注入拉取桩。
+ * opts.send 注入回执发送（测试收集；缺省走 feishu.sendText）；opts.fetchMessages 注入拉取桩；
+ * opts.today 注入「北京今日」锚（测试确定性；缺省 today()——相对日期与未来日期拦截的判定基准）。
  * 返回 { pulled, recorded, duplicates, pending, noise, llmUsed, synced }。
  */
-export async function runSalesExtraction(db, { llm, send } = {}) {
+export async function runSalesExtraction(db, { llm, send, today: todayOpt } = {}) {
   const salesCfg = getSetting(db, 'sales')
   const feishuCfg = getSetting(db, 'im.feishu')
   if (!salesCfg.chatId || !feishuCfg.appId || !feishuCfg.appSecret) {
@@ -98,7 +138,45 @@ export async function runSalesExtraction(db, { llm, send } = {}) {
   const cursor = salesCursor(db, salesCfg.chatId)
   const { messages } = await feishu.fetchMessages(feishuCfg, { groupKey: salesCfg.chatId }, cursor)
   const out = { pulled: messages.length, recorded: 0, duplicates: 0, pending: 0, noise: 0, llmUsed: 0, opsReports: 0, opsRevised: 0, leads: 0 }
-  const todayStr = today() // 北京日（S19；相对日期「今天/昨天」的锚）
+  const todayStr = todayOpt ?? today() // 北京日（S19；相对日期「今天/昨天」与未来日期拦截的锚）
+
+  /**
+   * S81-2/S81-7：运营日报落库（确定性与 LLM 兜底共用）。逐份：未来日期/缺关键字段 → pending + 群提醒
+   * （不猜不改日期）；其余 (账号, 日) 修订覆盖 + 线索区块去重入库。
+   * 归属（v0.95.2/K81 修订 + v0.99.6/K88 一人多号细化）：显式填了「运营账号」保留小号名（防互盖），
+   * 缺账号回退发言人名册名。
+   */
+  const storeOpsReports = async (reports, rowId, msg) => {
+    const owner = resolveAssistantByOpenId(db, msg.speakerId)
+    const stored = []
+    for (const r of reports) {
+      if (r.futureDate) {
+        updateSalesMessageStatus(db, rowId, 'pending_fields', `日报日期为未来日期（${r.fields.day}）`)
+        out.pending++
+        await reply(`⚠️ 一份运营日报的日期为未来日期（${r.fields.day}），请核对修改后重新发送～`)
+        continue
+      }
+      if (r.missing.length) {
+        updateSalesMessageStatus(db, rowId, 'pending_fields', `日报缺 ${r.missing.join('/')}`)
+        out.pending++
+        await reply(`⚠️ 一份运营日报缺关键字段（${r.missing.join('、')}），请补发完整日报～`)
+        continue
+      }
+      const account = r.fields.account || owner
+      const fields = { ...r.fields, account }
+      const up = upsertOpsReport(db, fields, { messageId: msg.id, speakerId: msg.speakerId ?? '' })
+      for (const lead of r.leads) {
+        const lid = insertLeadIfAbsent(db, { ...lead, account }, { messageId: msg.id, day: fields.day, account, leadSource: 'digest' })
+        if (lid) out.leads++
+      }
+      if (up.created) out.opsReports++; else out.opsRevised++
+      stored.push(up)
+    }
+    if (stored.length) {
+      const changed = stored.some((up) => up.speakerChanged)
+      updateSalesMessageStatus(db, rowId, 'ops_report', `${stored.map((up) => `日报 #${up.id} r${up.revision}`).join('、')}${changed ? '（换人代报）' : ''}`)
+    }
+  }
   const images = [] // S80：本轮图片消息（纯图与图文混排都收集，第二遍归属）
 
   // 第一遍：三类消息分流（S81：日报 → 线索 → 报单，模板特征互斥）+ 各自落库
@@ -115,28 +193,29 @@ export async function runSalesExtraction(db, { llm, send } = {}) {
     const rowId = recordSalesMessage(db, { ...base, status: 'noise' })
     if (!rowId) continue // message_id 幂等：重放/刷屏零重复（S79-2）
 
-    // —— S81-2 日终汇总：修订覆盖 + 线索区块去重并入 + 名册学习 ——
+    // —— S81-2/S81-7 日终汇总：修订覆盖 + 线索区块去重并入 + 一人多号分份；示范模板静默忽略 ——
     if (looksLikeOpsReport(text)) {
-      const p = parseOpsReport(text, { today: todayStr })
-      if (!p.matched) { out.noise++; continue }
-      if (p.missing.length) { // v0.95.2：账号不再必填（归属=发言人名册名），仅日期必填
-        updateSalesMessageStatus(db, rowId, 'pending_fields', `日报缺 ${p.missing.join('/')}`)
-        out.pending++
-        await reply(`⚠️ 一份运营日报缺关键字段（${p.missing.join('、')}），请补发完整日报～`)
+      const p = parseOpsReports(text, { today: todayStr })
+      if (p.matched) {
+        if (p.isTemplate) { out.noise++; continue } // 空白/示范模板：不报缺字段、不挂黄牌（S81-7）
+        await storeOpsReports(p.reports, rowId, msg)
         continue
       }
-      // v0.95.2（K81 修订）：日报归属 = 发言人名册名（文本「运营账号」字段降为参考）
-      const owner = resolveAssistantByOpenId(db, msg.speakerId)
-      const account = owner ?? p.fields.account
-      const fields = { ...p.fields, account }
-      const up = upsertOpsReport(db, fields, { messageId: msg.id, speakerId: msg.speakerId ?? '' })
-      for (const lead of p.leads) {
-        const lid = insertLeadIfAbsent(db, { ...lead, account }, { messageId: msg.id, day: p.fields.day, account, leadSource: 'digest' })
-        if (lid) out.leads++
+      // 结构未命中（口语汇报，仅标题词命中）→ 落到下方 LLM 宽容兜底，不在此按噪音丢弃（入库优先）
+    }
+
+    // —— S81-7 非模板口语运营日报：LLM 宽容兜底（未配置/判非日报则落回下方常规分流，不阻塞）——
+    if (looksLikeOpsSignal(text) && !looksLikeLeadsMessage(text) && !parseReport(text, { today: todayStr }).matched) {
+      const adapter = getLlm(db, llm, { purpose: 'extraction' })
+      if (adapter) {
+        try {
+          out.llmUsed++
+          const reports = await llmOpsFallback(adapter, text, { today: todayStr })
+          const usable = reports.filter((r) => !r.isTemplate)
+          if (usable.length) { await storeOpsReports(usable, rowId, msg); continue }
+          if (reports.length) { out.noise++; continue } // 模型只认出示范模板：静默忽略
+        } catch { /* 兜底失败按下方常规分流处理 */ }
       }
-      updateSalesMessageStatus(db, rowId, 'ops_report', `日报 #${up.id} r${up.revision}${up.speakerChanged ? '（换人代报）' : ''}`)
-      if (up.created) out.opsReports++; else out.opsRevised++
-      continue
     }
 
     // —— S81-3 零散线索：确定性 + LLM 兜底，去重入库；归属按发言人名册反查 ——
@@ -168,6 +247,7 @@ export async function runSalesExtraction(db, { llm, send } = {}) {
     }
 
     const parsed = parseReport(text, { today: todayStr })
+    if (parsed.isTemplate) { out.noise++; continue } // S79-9：空白/示范模板静默忽略——不报缺字段、不挂黄牌
     let fields = parsed.matched ? parsed.fields : null
     let missing = parsed.matched ? parsed.missing : []
 
@@ -184,6 +264,14 @@ export async function runSalesExtraction(db, { llm, send } = {}) {
     }
 
     if (!fields) { out.noise++; continue } // 噪音：无结构无强信号，或 LLM 判非报单/兜底失败
+
+    // S79-9（v0.99.6）：未来手误日期——拦截不落账、不静默猜改（确定性与 LLM 兜底两路），提醒核对后补发
+    if (fields.dealDay && fields.dealDay > todayStr) {
+      updateSalesMessageStatus(db, rowId, 'pending_fields', `成交日期为未来日期（${fields.dealDay}）`)
+      out.pending++
+      await reply(`⚠️ 收到一条成交报单的成交日期为未来日期（${fields.dealDay}），请核对修改后重新发送～`)
+      continue
+    }
 
     // 业务查重前置（S79-2）：同一订单的残缺重发/刷屏一律判重（静默——重复不回执，台账留痕）
     const dup = findSalesDuplicate(db, fields)

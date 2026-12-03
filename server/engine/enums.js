@@ -104,8 +104,8 @@ export const DEFAULT_SETTINGS = {
     extractionEnabled: true,
     alertCron: '*/15 * * * *',     // 预警提醒（默认每 15 分钟）
     alertEnabled: true,
-    reportCron: '0 18 * * *',      // 日报提醒（默认每日 18:00）
-    reportEnabled: true,
+    reportCron: '0 18 * * *',      // 日报提醒（默认每日 18:00；v0.99.6 起默认关闭）
+    reportEnabled: false,          // v0.99.6（K88，用户拍板）：彻底关闭每日 18:00 个人待办推送（存量库由 migration 0045 关闭）
     calendarSyncCron: '*/30 * * * *', // 项目日历同步（S22，默认每 30 分钟）
     calendarSyncEnabled: true,
     backupCron: '30 3 * * *',          // 数据库异地备份（S34，默认每日 03:30 避开整点；存储未配全时静默跳过）
@@ -116,9 +116,9 @@ export const DEFAULT_SETTINGS = {
     morningEnabled: true,
     salesCron: '*/30 * * * *',         // 销售报单抽取（S79，默认每 30 分钟；游标幂等增量）
     salesEnabled: false,               // 默认关——云文档 scope/外部群/表格授权配齐后手动开（S22 同构）
-    salesReportCron: '0 20 * * *',     // 销售每日汇总播报（S79，默认 20:00；日级幂等——当日已推不重发）
+    salesReportCron: '0 9 * * *',      // 销售每日汇总播报（S79，v0.99.6/K88 默认次日早 09:00 汇总昨日 0–24 点；按汇总日幂等——已播报不重发）
     salesReportEnabled: false,         // 默认关，与 salesEnabled 同批开启
-    salesBitableCron: '45 21 * * *',   // 位表回灌（S84，默认每日 21:45，v0.99.4 用户改定——赶在 22:00 日报前；位表手工/迁移行→库，全表 upsert 幂等）
+    salesBitableCron: '45 8 * * *',    // 位表回灌（S84，v0.99.6 默认每日 08:45——赶在 09:00 战报前，昨晚报单当晚手工补录当天进统计；位表手工/迁移行→库，全表 upsert 幂等）
     salesBitableSyncEnabled: true,     // 默认开——凭证默认值即生产值，未配全时 runner 内跳过
   },
   // S22 项目日历：feishuCalendarId 空=未初始化（配置台「外部依赖→飞书」初始化写入；同步任务静默跳过）

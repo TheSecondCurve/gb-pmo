@@ -1,7 +1,9 @@
-// S79（v0.94，design.md K79）销售域·每日汇总播报：今日/本月单数与金额、按小助手分布、待补发数
+// S79（v0.94，design.md K79）销售域·每日汇总播报：汇总日单数与金额、本月累计、按产品分布、待补发数
 // 以**飞书汇总卡片**推送销售群（K41 确定性模板；卡片发送失败自动降级纯文本补发——S55 必达语义）。
-// S83（v0.98，K86）：目标进度节——当日命中「成交目标设定表」区间按周期口径；v0.99.1（K86 修订）周期外
+// S83（v0.98，K86）：目标进度节——汇总日命中「成交目标设定表」区间按周期口径；v0.99.1（K86 修订）周期外
 // 降级本月口径（本月累计/最近设定目标金额），目标节永不缺席（仅表无有效行/读取失败省节，不阻塞必达）。
+// v0.99.6（K88）：播报改次日早 09:00 汇总**昨日全天（00:00–24:00）**——销售群报单与运营日报多在 22:50 后发送，
+// 当晚播报必漏晚单；幂等改按「汇总日」判定（scheduler_runs.summary 带 "day"），跨次日不误撞前一日运行记录。
 // 日级幂等——当日已成功播报（scheduler_runs 有 ok 行）不重发，force 可越（S67-5 手动语义）。
 
 import { getSetting } from '../engine/settings.js'
@@ -91,7 +93,7 @@ async function resolveTarget(db, { feishuCfg, salesCfg, day, sales }) {
 export function buildSalesReportText({ day, sales, ops, target }) {
   const lines = [
     `📊 销售日报 ${day}`,
-    `今日成交 ${sales.today.count} 单，合计 ${fmt(sales.today.amount)}`,
+    `当日成交 ${sales.today.count} 单，合计 ${fmt(sales.today.amount)}`,
     `本月累计 ${sales.month.count} 单，合计 ${fmt(sales.month.amount)}`,
   ]
   if (target) lines.push(targetLine(target))
@@ -100,10 +102,13 @@ export function buildSalesReportText({ day, sales, ops, target }) {
     for (const p of sales.byProduct) lines.push(`  ${p.product}：${p.n} 单 ${fmt(p.amount)}`)
   }
   if (ops && ops.rows && ops.rows.length) {
-    lines.push('今日运营动作：')
+    lines.push('当日运营动作：')
     const dash = (v) => (v == null ? '-' : v)
+    const compact = opsReachAllEmpty(ops.rows) // S81-7：触达/互动全空（精简 7 项模板）时不渲染这两组
     for (const r of ops.rows) {
-      lines.push(`  ${r.account}：好友${dash(r.newFriends)} 触达${dash(r.activeReach)}/${dash(r.passiveReach)} 朋友圈${dash(r.momentsCount)} 线索${r.leadCount}`)
+      lines.push(compact
+        ? `  ${r.account}：好友${dash(r.newFriends)} 朋友圈${dash(r.momentsCount)} 线索${r.leadCount}`
+        : `  ${r.account}：好友${dash(r.newFriends)} 触达${dash(r.activeReach)}/${dash(r.passiveReach)} 朋友圈${dash(r.momentsCount)} 线索${r.leadCount}`)
     }
     const diffs = ops.rows.filter((r) => r.diff != null && Math.abs(r.diff) >= 0.01)
     if (diffs.length) {
@@ -111,28 +116,36 @@ export function buildSalesReportText({ day, sales, ops, target }) {
       for (const r of diffs) lines.push(`  ${r.account}：日报 ${fmt(r.reportedAmount)} / 实收 ${fmt(r.actualAmount)}，差 ${fmt(Math.abs(r.diff))}`)
     }
   }
-  if (sales.pendingToday > 0) lines.push(`⚠️ 今日有 ${sales.pendingToday} 条报单缺关键字段待补发`)
+  if (sales.pendingToday > 0) lines.push(`⚠️ 当日有 ${sales.pendingToday} 条报单缺关键字段待补发`)
   return lines.join('\n')
+}
+
+/** S81-7：触达与互动四项指标全空（团队已砍掉这 4 项、改精简模板）→ 卡片与文本运营动作节精简。 */
+export function opsReachAllEmpty(rows) {
+  return (rows ?? []).every((r) => [r.activeReach, r.passiveReach, r.activeInteract, r.passiveInteract].every((v) => v == null))
 }
 
 /**
  * 每日汇总播报（调度器 salesReportCron / 手动触发）。
  * opts.send 双通道注入 { card, text }（测试收集/故障注入）；缺省走飞书真实投递。
- * opts.day 显式指定汇总日（缺省北京今日，S19）——同时驱动幂等窗口锚点与目标区间匹配（S83）。
+ * opts.day 显式指定汇总日（缺省北京**昨日**，S19/K88——次日早 09:00 汇总昨日 0–24 点全天），
+ * 同时驱动目标区间匹配（S83）与幂等判定。
  * 返回 { pushed, day, text, targetError? } 或 { pushed: false, reason }；降级后仍失败上抛（调度器落台账）。
  * targetError 仅在目标表读取失败时出现（S83 省节不阻塞；undefined = 目标链路正常）。
  */
-export async function dailySalesReport(db, { send, force = false, day = today() } = {}) {
+export async function dailySalesReport(db, { send, force = false, day = addDays(today(), -1) } = {}) {
   const salesCfg = getSetting(db, 'sales')
   const feishuCfg = getSetting(db, 'im.feishu')
   if (!salesCfg.chatId || !feishuCfg.appId) return { pushed: false, reason: 'sales.chatId 或 im.feishu 凭证未配置' }
 
-  const dayStartMs = Date.parse(`${day}T00:00:00+08:00`) // 北京日零点（S19；幂等窗口锚）
   if (!force) {
+    // 幂等（K88）：该汇总日已有成功播报即不重发。运行记录 summary 携带 "day":"<汇总日>"（summarizeResult 截断 400 字，
+    // day 位于头部不受影响）；无 summary 的历史行退回「汇总日零点起有成功运行」的旧口径。
     const ran = db.prepare(
-      `SELECT COUNT(*) AS n FROM scheduler_runs WHERE task = 'salesReport' AND ok = 1 AND created_at >= ?`
-    ).get(dayStartMs).n
-    if (ran > 0) return { pushed: false, reason: '今日已播报（日级幂等）' }
+      `SELECT COUNT(*) AS n FROM scheduler_runs WHERE task = 'salesReport' AND ok = 1
+        AND (summary LIKE ? OR (summary IS NULL AND created_at >= ?))`
+    ).get(`%"day":"${day}"%`, Date.parse(`${day}T00:00:00+08:00`)).n
+    if (ran > 0) return { pushed: false, reason: '该汇总日已播报（日级幂等）' }
   }
 
   const s = salesSummary(db, { day })

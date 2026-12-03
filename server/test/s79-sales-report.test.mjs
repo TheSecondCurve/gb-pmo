@@ -11,6 +11,7 @@ import { syncPendingToBitable } from '../brain/salesSync.js'
 import { salesSummary, targetProgress, listSalesRecords, insertSalesRecord, recordSalesMessage } from '../engine/sales.js'
 import { dailySalesReport, buildSalesReportText } from '../brain/salesReport.js'
 import { dueTasks } from '../brain/scheduler.js'
+import { today, addDays } from '../db/time.js'
 
 function stubFetch(routes) {
   const calls = []
@@ -251,11 +252,11 @@ describe('S79-5 汇总统计与每日播报（北京日界，日级幂等）', (
     expect(top).toEqual({ assistant: '漫漫', n: 2, amount: 13165 })
     const prod = s.byProduct.find((x) => x.product === '2026女商私董')
     expect(prod).toEqual({ product: '2026女商私董', n: 1, amount: 12800 })
-    expect(buildSalesReportText({ day: s.day, sales: s, ops: null })).toContain('今日成交 2 单')
+    expect(buildSalesReportText({ day: s.day, sales: s, ops: null })).toContain('当日成交 2 单')
     expect(buildSalesReportText({ day: s.day, sales: s, ops: null })).toContain('15,799')
   })
 
-  it('S79-5: 每日播报为汇总卡片（K41 模板）；卡片失败降级文本；日级幂等不重发', async () => {
+  it('S79-5: 每日播报为汇总卡片（K41 模板）；卡片失败降级文本；日级幂等不重发；次日 09:00 默认汇总昨日且不误撞昨日运行记录', async () => {
     const D = '2026-11-18' // 与上一 it 落的数据同日（显式传 day，不依赖真实时钟）
     const mk = (cards, texts, failCard = false) => ({
       card: async (c) => { if (failCard) throw new Error('card boom'); cards.push(c) },
@@ -271,7 +272,7 @@ describe('S79-5 汇总统计与每日播报（北京日界，日级幂等）', (
     expect(c.header.template).toBe('green')
     expect(c.header.title.content).toContain(`销售日报 ${D}`)
     const flat = JSON.stringify(c)
-    expect(flat).toContain('今日成交 2 单')
+    expect(flat).toContain('当日成交 2 单')
     expect(flat).toContain('15,799')
     expect(flat).toContain('产品') // column_set 明细表头（产品/单数/金额）
     expect(flat).toContain('2026女商私董')
@@ -285,10 +286,10 @@ describe('S79-5 汇总统计与每日播报（北京日界，日级幂等）', (
     expect(r2.degraded).toBe(true)
     expect(c2.length).toBe(0) // 卡片未送达
     expect(t2.length).toBe(1)
-    expect(t2[0]).toContain('今日成交 2 单')
+    expect(t2[0]).toContain('当日成交 2 单')
     expect(t2[0]).toContain('15,799')
 
-    // 日级幂等：当日已有成功播报（scheduler_runs ok 行）不重发
+    // 日级幂等：同汇总日已有成功播报不重发
     ctx.db.prepare(
       `INSERT INTO scheduler_runs (task, origin, started_at, duration_ms, ok, summary, created_at)
        VALUES ('salesReport', 'cron', ?, 1, 1, NULL, ?)`
@@ -298,6 +299,29 @@ describe('S79-5 汇总统计与每日播报（北京日界，日级幂等）', (
     expect(r3.pushed).toBe(false)
     expect(c3.length).toBe(0)
     expect(t3.length).toBe(0) // 未重发
+
+    // v0.99.6（K88）：默认不传 day → 汇总昨日全天（00:00–24:00）；且昨日 09:00 跑过（播报前天）不会误拦今天 09:00 播报昨日
+    ctx.db.prepare("DELETE FROM scheduler_runs WHERE task = 'salesReport'").run()
+    const yest = addDays(today(), -1)
+    const dayBefore = addDays(today(), -2)
+    ctx.db.prepare(
+      `INSERT INTO scheduler_runs (task, origin, started_at, duration_ms, ok, summary, created_at)
+       VALUES ('salesReport', 'cron', ?, 1, 1, ?, ?)`
+    ).run(Date.parse(`${yest}T09:00:00+08:00`), JSON.stringify({ pushed: true, day: dayBefore }), Date.parse(`${yest}T09:00:02+08:00`))
+    const c4 = []; const t4 = []
+    const r4 = await dailySalesReport(ctx.db, { send: mk(c4, t4) })
+    expect(r4.pushed).toBe(true)
+    expect(r4.day).toBe(yest) // 默认汇总昨日
+    expect(c4[0].header.title.content).toContain(`销售日报 ${yest}`)
+    // 今天已成功播报昨日后，同日重跑幂等跳过
+    ctx.db.prepare(
+      `INSERT INTO scheduler_runs (task, origin, started_at, duration_ms, ok, summary, created_at)
+       VALUES ('salesReport', 'cron', ?, 1, 1, ?, ?)`
+    ).run(Date.now(), JSON.stringify({ pushed: true, day: yest }), Date.now())
+    const c5 = []; const t5 = []
+    const r5 = await dailySalesReport(ctx.db, { send: mk(c5, t5) })
+    expect(r5.pushed).toBe(false)
+    expect(c5.length).toBe(0)
   })
 })
 
@@ -318,6 +342,7 @@ describe('S79-7 配置：默认值即生产值、可改、开关默认关', () =
     expect(sched.salesEnabled).toBe(false)
     expect(sched.salesReportEnabled).toBe(false)
     expect(sched.salesCron).toBe('*/30 * * * *')
+    expect(sched.salesReportCron).toBe('0 9 * * *') // v0.99.6（K88）：默认次日早 09:00 汇总昨日
     expect(dueTasks(sched, { salesExtraction: 0 }, Date.now())).not.toContain('salesExtraction')
 
     setSetting(ctx.db, 'scheduler', { salesEnabled: true, salesCron: '* * * * *' })
@@ -447,6 +472,101 @@ describe('S79-8 分销入账口径：女商入账销售额入 amount、原成交
       const syncedFields = bitablePayloads[0].records.map((x) => x.fields)
       expect(syncedFields.find((f) => f.订单编号 === 'S798DIST01')).toMatchObject({ 金额: 3000, 备注: '联合课程；成交总金额 ¥10,000' })
       expect(syncedFields.find((f) => f.订单编号 === 'S798DIST02')).toMatchObject({ 金额: 5000, 备注: '口语补报；成交总金额 ¥20,000' })
+    } finally { s.restore() }
+  })
+})
+
+describe('S79-9 示范模板过滤与未来日期拦截（v0.99.6，K88）', () => {
+  it('S79-9: 空白示范模板（仅含示例日期/显式模板声明）静默判噪音，不进 pending、不报错、不挂黄牌', async () => {
+    ctx.db.prepare('DELETE FROM sales_records').run()
+    ctx.db.prepare('DELETE FROM sales_messages').run()
+    setSetting(ctx.db, 'sales', { chatId: 'oc_s79_9', baseToken: 'base_s79_9', tableId: 'tbl_s79_9', targetTableId: '' })
+
+    // 线上实证（2026-12-02 16:39 小胖示范模板）：除示例日期外其余业务字段全空
+    const blankTpl = `【销售成交报单】
+成交日期：2026年12 月 1 日 
+成交金额：
+女商入账销售额：
+成交产品：
+成交小助手：
+客户昵称/标识：
+订单号：
+付款平台：
+付款账号或交易号：
+成交凭证：
+是否属于自营产品：
+是否涉及分销：
+备注：`
+    const demoTpl = `大家以后按这个报单模板填：
+【销售成交报单】
+成交日期：2026-12-02
+成交金额：
+成交产品：示例产品`
+    expect(parseReport(blankTpl).isTemplate).toBe(true)
+    expect(parseReport(demoTpl).isTemplate).toBe(true)
+
+    const items = [
+      msg('om_s799_blank', blankTpl, 30001),
+      msg('om_s799_demo', demoTpl, 30002),
+    ]
+    const s = stubFetch([TOKEN_OK, ['/im/v1/messages', () => ({ code: 0, data: { has_more: false, items } })]])
+    const sent = []
+    try {
+      const r = await runSalesExtraction(ctx.db, { send: (t) => sent.push(t), today: '2026-12-03' })
+      expect(r.pending).toBe(0)
+      expect(r.recorded).toBe(0)
+      expect(r.noise).toBe(2)
+      expect(sent).toEqual([]) // 零报错零打扰
+      expect(listSalesRecords(ctx.db, {})).toHaveLength(0)
+      const statuses = ctx.db.prepare('SELECT status FROM sales_messages').all().map((x) => x.status)
+      expect(statuses).toEqual(['noise', 'noise'])
+    } finally { s.restore() }
+  })
+
+  it('S79-9: 未来手误日期（确定性与 LLM 兜底两路）——拦截不落账、群提醒核对修改，绝不静默猜改日期', async () => {
+    ctx.db.prepare('DELETE FROM sales_records').run()
+    ctx.db.prepare('DELETE FROM sales_messages').run()
+    setSetting(ctx.db, 'sales', { chatId: 'oc_s79_9b', baseToken: 'base_s79_9b', tableId: 'tbl_s79_9b', targetTableId: '' })
+
+    const todayStr = '2026-12-03'
+    // 线上实证（2026-12-02 23:05 小胖手误写 2026年12 月 12日）
+    const futureDeal = `【销售成交报单】
+成交日期：2026年12 月 12日 
+成交金额：900
+女商入账销售额：900
+成交产品：amier产品分成
+成交小助手：圆圆
+客户昵称/标识：amier
+订单号：
+付款平台：转蔫蔫支付宝`
+
+    const { llm } = scriptedLlm(JSON.stringify({
+      isReport: true, confidence: 0.95,
+      fields: { dealDate: '2026-12-20', amount: '1299', product: '商业下午茶旁听', customerNick: '未来客' },
+    }))
+    const items = [
+      msg('om_s799_fut1', futureDeal, 30101),
+      msg('om_s799_fut2', '出单了！客户未来客 1299 成交日期12月20日', 30102),
+    ]
+    const s = stubFetch([TOKEN_OK, ['/im/v1/messages', () => ({ code: 0, data: { has_more: false, items } })]])
+    const sent = []
+    try {
+      const r = await runSalesExtraction(ctx.db, { llm, send: (t) => sent.push(t), today: todayStr })
+      expect(r.recorded).toBe(0)
+      expect(r.pending).toBe(2)
+      expect(listSalesRecords(ctx.db, {})).toHaveLength(0) // 不落库不猜改
+      expect(sent.some((t) => t.includes('2026-12-12') && t.includes('未来日期'))).toBe(true)
+      expect(sent.some((t) => t.includes('2026-12-20') && t.includes('未来日期'))).toBe(true)
+
+      // 修正日期补发后正常入库
+      items.length = 0
+      items.push(msg('om_s799_fix1', futureDeal.replace('2026年12 月 12日', '2026年12月2日'), 30103))
+      const r2 = await runSalesExtraction(ctx.db, { send: (t) => sent.push(t), today: todayStr })
+      expect(r2.recorded).toBe(1)
+      const rows = listSalesRecords(ctx.db, {})
+      expect(rows).toHaveLength(1)
+      expect(rows[0].dealDay).toBe('2026-12-02')
+      expect(rows[0].amount).toBe(900)
     } finally { s.restore() }
   })
 })
