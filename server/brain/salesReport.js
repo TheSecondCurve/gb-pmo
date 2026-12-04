@@ -126,7 +126,7 @@ async function resolveTarget(db, { feishuCfg, salesCfg, day, sales }) {
     if (picked) {
       const tp = targetProgress(db, { day, target: picked })
       target = { scope: 'period', ...tp }
-      if (tp.excludedCount > 0) target.excluded = { keywords: excludeProducts, amount: tp.excludedAmount, count: tp.excludedCount }
+      // v0.99.10（K89 修订）：剔除不渲染注明（用户拍板「不需要写」）——target 不再带 excluded
     } else {
       const latest = latestTarget(total)
       if (latest) {
@@ -168,8 +168,7 @@ export function buildSalesReportText({ day, sales, ops, target }) {
   ]
   if (target) {
     lines.push(targetLine(target))
-    // v0.99.8（K89 修订）：目标口径剔除注明（总目标行「不计入产品」且区间内确有命中时）
-    if (target.excluded) lines.push(`（目标口径不含「${target.excluded.keywords.join('、')}」：已剔除 ${target.excluded.count} 单 ${fmt(target.excluded.amount)}）`)
+    // v0.99.10（K89 修订）：产品关键字剔除不渲染注明（用户拍板「不需要写」）
     // K89：个人目标明细（逐行，与卡片同口径）+ 未分配行
     if (target.persons && target.persons.length) {
       lines.push('个人目标（区间累计 / 目标）：')
