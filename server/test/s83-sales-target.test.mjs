@@ -525,7 +525,7 @@ describe('S83-9 目标口径例外·产品关键字剔除（v0.99.8，K89 修订
     expect(unassignedTargetAmount(ctx.db, { day: D, start: '2026-11-14', exclude: ['小胖', '六六'] })).toEqual({ amount: 800, count: 2 })
   })
 
-  it('S83-9: 端到端——总目标行填「刘润」：总目标/个人/未分配统一剔除并注明；不填则无注明；本月降级口径不剔除', async () => {
+  it('S83-9: 端到端——总目标行填「刘润」：总目标/个人/未分配统一剔除但不注明（v0.99.10）；不填则按全额；本月降级口径不剔除', async () => {
     seedExclude()
     setSetting(ctx.db, 'sales', { targetTableId: TARGET_TABLE })
     const withKw = () => ({ code: 0, data: { items: [
@@ -537,12 +537,15 @@ describe('S83-9 目标口径例外·产品关键字剔除（v0.99.8，K89 修订
       const cards = []
       await dailySalesReport(ctx.db, { send: mkSend(cards, []), force: true, day: D })
       const flat = JSON.stringify(cards[0])
-      expect(flat).toContain('目标口径不含「刘润」：已剔除 2 单 ¥10,500')
+      // v0.99.10（K89 修订，用户拍板「不需要写」）：剔除照常生效，但卡片不写注明
+      expect(flat).not.toContain('目标口径不含')
+      expect(flat).not.toContain('已剔除')
       expect(flat).toContain('区间累计 ¥1,300 / ¥100,000') // 1000 + 300
       expect(flat).toContain('未分配：¥300（1 单') // 张三 的 500 被剔除
       const texts = []
       await dailySalesReport(ctx.db, { send: mkSend([], texts, true), force: true, day: D })
       expect(texts[0]).toContain('小胖：¥1,000 / ¥1,000，完成率 100.0%') // 个人 1,000 + 未分配 300 = 总目标 1,300
+      expect(texts[0]).not.toContain('目标口径不含') // 降级文本同样不注明
     } finally { s.restore() }
 
     // 不填关键字：无注明行，按全额统计
