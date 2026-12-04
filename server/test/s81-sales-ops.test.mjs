@@ -6,7 +6,8 @@ import { setupApp } from './helpers.mjs'
 import { scriptedLlm } from './bot-kit.mjs'
 import { setSetting } from '../engine/settings.js'
 import { parseLeadsMessage, parseLeadLine, parseCount, looksLikeLeadsMessage, parseOpsReports } from '../engine/opsParser.js'
-import { insertLeadIfAbsent, opsSummary, syncAssistantsFromMembers, learnAssistantBinding, resolveAssistantByOpenId, listOpsPending } from '../engine/ops.js'
+import { insertLeadIfAbsent, opsSummary, syncAssistantsFromMembers, learnAssistantBinding, resolveAssistantByOpenId, listOpsPending, upsertOpsReport } from '../engine/ops.js'
+import { insertSalesRecord } from '../engine/sales.js'
 import { runSalesExtraction } from '../brain/salesExtract.js'
 import { buildSalesDailyCard, } from '../brain/bot/cards.js'
 import { buildSalesReportText } from '../brain/salesReport.js'
@@ -233,6 +234,69 @@ describe('S81-5 汇总与对账 + 播报三节', () => {
     expect(text).toContain('当日运营动作')
     expect(text).toContain('漫漫：好友5 触达32/18 朋友圈3 线索')
     expect(text).toContain('差 ¥1,700')
+  })
+
+  it('S81-5: 对账按人（v0.99.9，K81 修订）——匹配集内日报/实收按人汇总、重名归先出现的人、无主账号仍按账号、未传 persons 形态不变', () => {
+    const db = ctx.db
+    const DAY = '2026-12-03'
+    // 独立日期造数（不碰 11-19 的既有用例）：运营日报显式填的运营账号保留小号名（K88），报单按发言人名册名记（K81 修订）
+    const opsRow = (account, reported, k) => upsertOpsReport(db, { account, day: DAY, reportedAmount: reported }, { messageId: `om_recon_${k}`, speakerId: 'ou_seller_1' })
+    opsRow('六六', 1500, 'a'); opsRow('漫漫', 365, 'b'); opsRow('大发', 365, 'c'); opsRow('光光', 0, 'd'); opsRow('斯斯', 800, 'e'); opsRow('小光', 500, 'f')
+    const deal = (k, amount, assistant) => insertSalesRecord(db, { messageId: `om_recond_${k}`, orderNo: `RECON${k}`, dealDay: DAY, dealTs: 0, amount, product: '365连麦', assistant, customerNick: 'c' })
+    deal('1', 1500, '小胖'); deal('2', 365, '气球'); deal('3', 365, '登登')
+    try {
+      const persons = [
+        { name: '小胖', names: ['小胖', '六六', '圆圆'] },
+        { name: '气球', names: ['气球', '漫漫', '糖糖'] },
+        { name: '登登', names: ['登登', '小闪', '大发'] },
+        { name: '光光', names: ['光光'] },
+        { name: '慢持', names: ['慢持', '小光'] },
+      ]
+      const o = opsSummary(db, { day: DAY, persons })
+      const by = (label) => o.recon.find((r) => r.label === label)
+      // 日报在账号名下、报单在人名下 → 按人闭环，不再报假差异
+      expect(by('小胖')).toMatchObject({ kind: 'person', reportedAmount: 1500, actualAmount: 1500, diff: 0 })
+      expect(by('气球')).toMatchObject({ kind: 'person', reportedAmount: 365, actualAmount: 365, diff: 0 })
+      expect(by('登登')).toMatchObject({ kind: 'person', reportedAmount: 365, actualAmount: 365, diff: 0 })
+      expect(by('光光')).toMatchObject({ kind: 'person', reportedAmount: 0, actualAmount: 0, diff: 0 })
+      expect(by('慢持')).toMatchObject({ kind: 'person', reportedAmount: 500, actualAmount: 0, diff: 500 }) // 真缺口照常算出差
+      expect(by('斯斯')).toMatchObject({ kind: 'account', reportedAmount: 800, actualAmount: 0, diff: 800 }) // 无主账号：仍按账号
+      expect(o.recon.map((r) => r.label)).toEqual(['小胖', '气球', '登登', '光光', '慢持', '斯斯'])
+      // 按账号的 rows 形态不变
+      expect(o.rows.find((r) => r.account === '漫漫')).toMatchObject({ reportedAmount: 365, actualAmount: 0, diff: 365 })
+
+      // 重名归先出现的人：甲、乙都列了「漫漫」→ 只进甲，乙只剩大发
+      const dup = opsSummary(db, { day: DAY, persons: [{ name: '甲', names: ['漫漫'] }, { name: '乙', names: ['漫漫', '大发'] }] })
+      expect(dup.recon.find((r) => r.label === '甲')).toMatchObject({ reportedAmount: 365, actualAmount: 0, diff: 365 })
+      expect(dup.recon.find((r) => r.label === '乙')).toMatchObject({ reportedAmount: 365, actualAmount: 0, diff: 365 })
+      expect(dup.recon.find((r) => r.label === '六六')).toMatchObject({ kind: 'account', reportedAmount: 1500, diff: 1500 }) // 无人认领 → 回到按账号
+
+      // 卡片与降级文本：标题注明「按人」，只列差值非零的行
+      const sales = { day: DAY, today: { count: 3, amount: 2365 }, month: { count: 3, amount: 2365 }, byProduct: [], byAssistant: [], pendingToday: 0 }
+      const flat = JSON.stringify(buildSalesDailyCard({ day: DAY, sales, ops: o }))
+      expect(flat).toContain('**对账**（日报口径 − 报单实收，按人）')
+      expect(flat).toContain('⚠️ 慢持：日报 ¥500 / 实收 ¥0，差 ¥500')
+      expect(flat).toContain('⚠️ 斯斯：日报 ¥800 / 实收 ¥0，差 ¥800')
+      expect(flat).not.toContain('漫漫：日报')
+      expect(flat).not.toContain('小胖：日报')
+      const text = buildSalesReportText({ day: DAY, sales, ops: o })
+      expect(text).toContain('对账（日报口径 − 报单实收，按人）：')
+      expect(text).toContain('慢持：日报 ¥500 / 实收 ¥0，差 ¥500')
+      expect(text).not.toContain('漫漫：日报')
+
+      // 未传 persons：无 recon 键，渲染回到按账号形态（与 v0.99.8 一致）
+      const legacy = opsSummary(db, { day: DAY })
+      expect(legacy.recon).toBeUndefined()
+      const legacyCard = JSON.stringify(buildSalesDailyCard({ day: DAY, sales, ops: legacy }))
+      expect(legacyCard).toContain('**对账**（日报口径 − 报单实收）')
+      expect(legacyCard).toContain('漫漫：日报 ¥365 / 实收 ¥0，差 ¥365')
+      const legacyText = buildSalesReportText({ day: DAY, sales, ops: legacy })
+      expect(legacyText).toContain('对账（日报口径 − 报单实收）：')
+      expect(legacyText).toContain('漫漫：日报 ¥365 / 实收 ¥0，差 ¥365')
+    } finally {
+      db.prepare('DELETE FROM ops_reports WHERE day = ?').run(DAY)
+      db.prepare("DELETE FROM sales_records WHERE order_no LIKE 'RECON%'").run()
+    }
   })
 })
 
