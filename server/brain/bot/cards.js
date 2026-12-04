@@ -282,6 +282,7 @@ const salesMoney = (n) => `¥${Number(n).toLocaleString('zh-CN', { maximumFracti
  * v0.99.6（K88）：播报改次日早 09:00 汇总昨日全天，文案用「当日成交/当日运营动作」（不再写「今日」）。
  * v0.99.7（K89）：target.persons（个人目标进度，调用侧已按完成率降序）存在时，目标进度行下附个人目标明细
  * （≤TABLE_MAX_ROWS 行成 4 列表：成员/区间累计/目标/完成率，超出退化文本行不截断）与可选「未分配」行。
+ * v0.99.9（K81 修订）：ops.recon（按人对账行）存在时「对账」节按人渲染并注明，否则沿用按账号行。
  * 输入 = { day, sales: salesSummary 返回体, ops: opsSummary 返回体, target: targetProgress 返回体? }；纯函数不感知 HTTP。
  * 投递层降级链（卡片失败→纯文本补发）在 brain/salesReport.js（K41/S55 同款）。
  */
@@ -341,10 +342,12 @@ export function buildSalesDailyCard({ day, sales, ops, target }) {
       ? `合计：新好友 ${t.newFriends ?? 0} · 朋友圈 ${t.momentsCount ?? 0} · 线索 ${t.leadCount ?? 0}`
       : `合计：新好友 ${t.newFriends ?? 0} · 触达 ${t.activeReach ?? 0}/${t.passiveReach ?? 0} · 线索 ${t.leadCount ?? 0}`))
   }
-  const diffs = (ops?.rows ?? []).filter((r) => r.diff != null && Math.abs(r.diff) >= 0.01)
+  // v0.99.9（K81 修订）：ops.recon（按人对账行）存在时渲染按人口径，否则沿用按账号行；仍只列差值非零的行
+  const reconRows = ops?.recon?.length ? ops.recon : (ops?.rows ?? [])
+  const diffs = reconRows.filter((r) => r.diff != null && Math.abs(r.diff) >= 0.01)
   if (diffs.length) {
-    elements.push(md(`**对账**（日报口径 − 报单实收）`))
-    elements.push(md(diffs.map((r) => `${Math.abs(r.diff) < 0.01 ? '✅' : '⚠️'} ${r.account}：日报 ${salesMoney(r.reportedAmount)} / 实收 ${salesMoney(r.actualAmount)}，差 ${salesMoney(Math.abs(r.diff))}`).join('\n')))
+    elements.push(md(`**对账**（日报口径 − 报单实收${ops.recon ? '，按人' : ''}）`))
+    elements.push(md(diffs.map((r) => `${Math.abs(r.diff) < 0.01 ? '✅' : '⚠️'} ${r.label ?? r.account}：日报 ${salesMoney(r.reportedAmount)} / 实收 ${salesMoney(r.actualAmount)}，差 ${salesMoney(Math.abs(r.diff))}`).join('\n')))
   }
   if (sales.pendingToday > 0) elements.push(md(`⚠️ 当日有 **${sales.pendingToday}** 条报单缺关键字段待补发`))
   return card('green', `📊 销售日报 ${day}`, elements)

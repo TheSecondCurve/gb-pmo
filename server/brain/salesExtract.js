@@ -29,7 +29,7 @@ async function llmFallback(llm, text, { today: todayStr }) {
     '你是销售成交报单解析器。用户消息是销售群里的成交报单（可能不按模板格式）。',
     '提取字段并以 JSON 返回：{"isReport":boolean,"confidence":number,',
     '"fields":{"dealDate":"YYYY-MM-DD 或 2026年11月18日 等原样","amount":"原成交总金额（含万/元单位）",',
-    '"netAmount":"女商入账销售额（分销合作产品若有单独报女商入账金额则填，否则留空字符串）",',
+    '"netAmount":"女商入账销售额（分销合作产品若单独报了女商入账金额/女商销售金额则填，否则留空字符串）",',
     '"orderNo":"订单号","product":"","assistant":"","customerNick":"","payPlatform":"","tradeNo":"",',
     '"selfOwned":"是/否","distribution":"是/否","note":""}}',
     '若消息同时提及成交总金额与女商入账销售额，分别填入 amount 与 netAmount，不要自行把总金额写进 note。',

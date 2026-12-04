@@ -175,8 +175,11 @@ export function learnAssistantBinding(db, { assistantName, openId }) {
 /**
  * 运营汇总（day 缺省北京今日）：各账号行（六项指标可空）+ 线索数（去重后计数）+
  * 对账（reported_amount − 当日 sales_records 实收，按名册名=assistant 匹配；报单无该账号时以日报额为差）。
+ * v0.99.9（K81 修订）：persons = [{ name, names }]（当日生效个人目标行的匹配集 = 目标对象 ∪ 包含账号，K89）
+ * 非空时返回体附 recon——按人对账：账号归首个把它列进匹配集的人（不重复计），日报口径/报单实收按人汇总；
+ * 不属于任何人的账号保留按账号对账。未传/空 persons 时返回体无 recon 键（形态不变）。
  */
-export function opsSummary(db, { day = today() } = {}) {
+export function opsSummary(db, { day = today(), persons = [] } = {}) {
   const rows = camelizeRows(db.prepare('SELECT * FROM ops_reports WHERE day = ? ORDER BY account').all(day))
   const byAccount = rows.map((r) => {
     const leadCount = countLeads(db, { day, account: r.account })
@@ -206,5 +209,29 @@ export function opsSummary(db, { day = today() } = {}) {
     reportedAmount: (t.reportedAmount ?? 0) + (r.reportedAmount ?? 0), actualAmount: (t.actualAmount ?? 0) + r.actualAmount,
     leadCount: (t.leadCount ?? 0) + r.leadCount,
   }), {})
-  return { day, monthStart: monthStartOf(day), rows: byAccount, totals }
+  const out = { day, monthStart: monthStartOf(day), rows: byAccount, totals }
+  if (persons.length) out.recon = reconcileByPerson(byAccount, persons)
+  return out
+}
+
+/**
+ * 按人对账行（v0.99.9，K81 修订）：kind=person（匹配集内日报/实收汇总；匹配集内任一日报填了金额才出行）
+ * + kind=account（无主账号，与 rows 行同口径）。行序 = persons 顺序在前、无主账号按 rows 顺序在后。
+ * 对账的实收是当日成交全额（不做 S83-9 的产品关键字剔除）。
+ */
+function reconcileByPerson(byAccount, persons) {
+  const round2 = (n) => Math.round(n * 100) / 100
+  const owner = new Map() // 账号名 → 首个把它列进匹配集的人（下标），不重复计
+  persons.forEach((p, i) => { for (const n of p.names ?? []) if (!owner.has(n)) owner.set(n, i) })
+  const sum = (rows, key) => round2(rows.reduce((a, r) => a + (r[key] ?? 0), 0))
+  const personRows = persons.map((p, i) => {
+    const mine = byAccount.filter((r) => owner.get(r.account) === i)
+    const reportedAmount = mine.some((r) => r.reportedAmount != null) ? sum(mine, 'reportedAmount') : null
+    const actualAmount = sum(mine, 'actualAmount')
+    return { kind: 'person', label: p.name, reportedAmount, actualAmount, diff: reportedAmount == null ? null : round2(reportedAmount - actualAmount) }
+  }).filter((r) => r.reportedAmount != null)
+  const accountRows = byAccount
+    .filter((r) => r.diff != null && !owner.has(r.account))
+    .map((r) => ({ kind: 'account', label: r.account, reportedAmount: r.reportedAmount, actualAmount: r.actualAmount, diff: r.diff }))
+  return [...personRows, ...accountRows]
 }

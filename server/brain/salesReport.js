@@ -8,6 +8,7 @@
 // v0.99.7（K89）：目标表加「目标对象」「包含账号」两列——无对象（或汇总词）的行为总目标行（口径不变），
 // 填成员名的行为个人目标行：按「目标对象 ∪ 包含账号」匹配 sales_records.assistant 逐人算区间累计与完成率
 // （人名与账号名混存的成交归属列由此对齐到人），总目标为周期口径时另列区间内未归属任何个人的「未分配」成交。
+// v0.99.9（K81 修订）：对账按人——目标表有生效个人行时把匹配集传给 opsSummary（返回 recon），卡片/文本的「对账」节按人渲染。
 
 import { getSetting } from '../engine/settings.js'
 import { salesSummary, targetProgress, unassignedTargetAmount, targetMatchNames } from '../engine/sales.js'
@@ -151,7 +152,8 @@ async function resolveTarget(db, { feishuCfg, salesCfg, day, sales }) {
         if (others.amount > 0) target.others = others
       }
     }
-    return { target }
+    // v0.99.9（K81 修订）：当日生效个人行的匹配集回传给调用侧——对账按人（S81-5）
+    return { target, personSets: active.map((t) => ({ name: t.name, names: targetMatchNames(t) })) }
   } catch (e) {
     return { target: null, targetError: e.message }
   }
@@ -188,10 +190,11 @@ export function buildSalesReportText({ day, sales, ops, target }) {
         ? `  ${r.account}：好友${dash(r.newFriends)} 朋友圈${dash(r.momentsCount)} 线索${r.leadCount}`
         : `  ${r.account}：好友${dash(r.newFriends)} 触达${dash(r.activeReach)}/${dash(r.passiveReach)} 朋友圈${dash(r.momentsCount)} 线索${r.leadCount}`)
     }
-    const diffs = ops.rows.filter((r) => r.diff != null && Math.abs(r.diff) >= 0.01)
-    if (diffs.length) {
-      lines.push('对账（日报口径 − 报单实收）：')
-      for (const r of diffs) lines.push(`  ${r.account}：日报 ${fmt(r.reportedAmount)} / 实收 ${fmt(r.actualAmount)}，差 ${fmt(Math.abs(r.diff))}`)
+    const diffs = ops.recon?.length ? ops.recon : ops.rows // v0.99.9（K81 修订）：按人对账行存在时优先，否则沿用按账号行
+    const shown = diffs.filter((r) => r.diff != null && Math.abs(r.diff) >= 0.01)
+    if (shown.length) {
+      lines.push(`对账（日报口径 − 报单实收${ops.recon ? '，按人' : ''}）：`)
+      for (const r of shown) lines.push(`  ${r.label ?? r.account}：日报 ${fmt(r.reportedAmount)} / 实收 ${fmt(r.actualAmount)}，差 ${fmt(Math.abs(r.diff))}`)
     }
   }
   if (sales.pendingToday > 0) lines.push(`⚠️ 当日有 ${sales.pendingToday} 条报单缺关键字段待补发`)
@@ -227,8 +230,8 @@ export async function dailySalesReport(db, { send, force = false, day = addDays(
   }
 
   const s = salesSummary(db, { day })
-  const o = opsSummary(db, { day }) // S81：运营动作与对账（无日报数据时 rows 为空，卡片自动省节）
-  const { target, targetError } = await resolveTarget(db, { feishuCfg, salesCfg, day, sales: s }) // S83：无有效行/失败省节；周期外本月降级（v0.99.1）
+  const { target, targetError, personSets } = await resolveTarget(db, { feishuCfg, salesCfg, day, sales: s }) // S83：无有效行/失败省节；周期外本月降级（v0.99.1）
+  const o = opsSummary(db, { day, persons: personSets }) // S81：运营动作与对账（无日报数据时 rows 为空，卡片自动省节）；v0.99.9：有生效个人行时对账按人
   const cardPayload = buildSalesDailyCard({ day, sales: s, ops: o, target })
   const fallbackText = buildSalesReportText({ day, sales: s, ops: o, target })
   const reply = send || {

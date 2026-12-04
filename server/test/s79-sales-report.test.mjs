@@ -411,6 +411,41 @@ describe('S79-8 分销入账口径：女商入账销售额入 amount、原成交
     expect(looksLikeReport('客户张总买了合作课，女商入账 3000')).toBe(true)
   })
 
+  it('S79-8: 「女商销售金额」等字段名容错（v0.99.9，K79 修订补充）——线上原文按 ¥1,500 入账、总额进备注；裸「销售金额」不当作入账额', () => {
+    // 线上实证（2026-12-03 23:50 报单）：入账额写在「女商销售金额」，此前不在别名表 → 整行被静默忽略、按 ¥2,999 入账
+    const live = `【销售成交报单】
+成交日期：2026年12 月 3日
+成交金额：2999
+女商销售金额：1500
+成交产品：吕白一对一咨询
+成交小助手：六六
+客户昵称/标识：柯柯Cakey
+订单号：859752161992931
+付款平台：微店
+付款账号或交易号：
+成交凭证：
+是否属于自营产品：否
+是否涉及分销：否
+备注：`
+    const r = parseReport(live)
+    expect(r.matched).toBe(true)
+    expect(r.missing).toEqual([])
+    expect(r.fields.amount).toBe(1500)
+    expect(r.fields.note).toBe('成交总金额 ¥2,999')
+
+    for (const alias of ['女商销售金额', '女商销售额', '女商入账销售金额', '女商金额', '女商实际入账金额', '女商实收金额']) {
+      const x = parseReport(`成交日期：2026-12-03\n成交金额：2999\n${alias}：1500\n备注：`)
+      expect(x.fields.amount).toBe(1500)
+      expect(x.fields.note).toBe('成交总金额 ¥2,999')
+    }
+
+    // 裸「销售金额」与「成交金额」同义：不当作入账额（防自营单被改小）——照常按成交金额入账、不写总额备注
+    const plain = parseReport('成交日期：2026-12-03\n成交金额：2999\n销售金额：1500')
+    expect(plain.matched).toBe(true)
+    expect(plain.fields.amount).toBe(2999)
+    expect(plain.fields.note).toBe('')
+  })
+
   it('S79-8: 端到端管线（模板+LLM 兜底）→ 入库/汇总/目标进度/多维表格同步全按入账额口径', async () => {
     ctx.db.prepare('DELETE FROM sales_records').run()
     ctx.db.prepare('DELETE FROM sales_messages').run()
