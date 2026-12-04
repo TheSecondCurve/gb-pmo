@@ -6,6 +6,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { setupApp } from './helpers.mjs'
 import { setSetting, getSetting } from '../engine/settings.js'
 import { salesSummary, insertSalesRecord, targetProgress, unassignedTargetAmount, excludedTargetAmount } from '../engine/sales.js'
+import { upsertOpsReport } from '../engine/ops.js'
 import { dailySalesReport, buildSalesReportText, parseTargetRows, pickTargetInterval, splitTargetRows, pickPersonTargets, matchNamesOf } from '../brain/salesReport.js'
 import { bitableListRecords } from '../brain/connectors/feishu.js'
 import { buildSalesDailyCard } from '../brain/bot/cards.js'
@@ -571,5 +572,45 @@ describe('S83-9 目标口径例外·产品关键字剔除（v0.99.8，K89 修订
       expect(texts3[0]).toContain('小胖：¥11,000 / ¥50,000') // 1000 + 10000（含刘润，未剔除）
       expect(texts3[0]).not.toContain('目标口径不含')
     } finally { s3.restore() }
+  })
+})
+
+// —— v0.99.9（K81 修订）：日报对账按人 ——
+describe('S81-5 修订（v0.99.9）：日报对账按人——目标表有生效个人行时 dailySalesReport 按匹配集对账', () => {
+  it('S81-5: 日报在账号名下、报单在人名下——有个人行时不再报假差异；无个人行时仍按账号提示', async () => {
+    ctx.db.prepare('DELETE FROM sales_records').run()
+    ctx.db.prepare('DELETE FROM ops_reports').run()
+    insertSalesRecord(ctx.db, { messageId: 'om_83r1', orderNo: 'T83R1', dealDay: D, dealTs: ms(D), amount: 365, product: '365连麦', assistant: '气球', customerNick: 'c' })
+    upsertOpsReport(ctx.db, { account: '漫漫', day: D, reportedAmount: 365 }, { messageId: 'om_83r2', speakerId: 'ou_83' })
+    setSetting(ctx.db, 'sales', { targetTableId: TARGET_TABLE })
+    try {
+      // 无个人行：按账号对账 → 假差异（漫漫日报 ¥365 / 实收 ¥0，报单其实记在气球名下）
+      const totalOnly = () => ({ code: 0, data: { items: [{ record_id: 'recTotal', fields: { ...PERIOD, 目标金额: 100000 } }], has_more: false } })
+      const s1 = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', totalOnly]])
+      try {
+        const cards = []
+        await dailySalesReport(ctx.db, { send: mkSend(cards, []), force: true, day: D })
+        expect(JSON.stringify(cards[0])).toContain('⚠️ 漫漫：日报 ¥365 / 实收 ¥0，差 ¥365')
+      } finally { s1.restore() }
+
+      // 有生效个人行（气球 ⊇ 漫漫）：按人对账 → 闭环，卡片与降级文本都无对账节
+      const withPerson = () => ({ code: 0, data: { items: [
+        { record_id: 'recTotal', fields: { ...PERIOD, 目标金额: 100000 } },
+        { record_id: 'recP1', fields: { ...PERIOD, 目标金额: 50000, 目标对象: '气球', 包含账号: '漫漫、糖糖' } },
+      ], has_more: false } })
+      const s2 = stubFetch([TOKEN_OK, ['/bitable/v1/apps/', withPerson]])
+      try {
+        const cards = []
+        const texts = []
+        await dailySalesReport(ctx.db, { send: mkSend(cards, []), force: true, day: D })
+        expect(JSON.stringify(cards[0])).toContain('气球')
+        expect(JSON.stringify(cards[0])).not.toContain('对账')
+        await dailySalesReport(ctx.db, { send: mkSend([], texts, true), force: true, day: D })
+        expect(texts[0]).toContain('气球')
+        expect(texts[0]).not.toContain('对账')
+      } finally { s2.restore() }
+    } finally {
+      ctx.db.prepare('DELETE FROM ops_reports').run()
+    }
   })
 })
