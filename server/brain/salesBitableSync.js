@@ -53,6 +53,9 @@ export function parseBitableDealRow(fields) {
 
 // K91：退款标记固定词（选「已退款」三字，天然不含于「不退款 / 未退款」中，避开线上「不退款，预存…」备注误伤）
 export const REFUND_MARK = '已退款'
+// K92：系统因多维表删行自动冲销时写入 note 的专属标记（含「已退款」以直接命中早报排除条件，同时标识可随源行恢复自动还原）
+export const AUTO_DELETE_NOTE_TAG = '多维表删行自动标记'
+const AUTO_DELETE_NOTE = `已退款（${AUTO_DELETE_NOTE_TAG}）`
 
 /**
  * 退款冲销行解析（纯函数，K91 / S86）：金额格元为显式数字 0（空 null 不算，字符串 '0' 不算）+ 备注含「已退款」+ 有效成交日期。
@@ -83,7 +86,9 @@ function sameDeal(row, rec) {
  * 返回 { attempted, inserted, updated, unchanged, dupSkipped, blankSkipped, pipelineSkipped }；
  * 配置未全 → { skipped: true, reason }；读取失败 → { error }（不抛，台账可见）。
  */
-export async function ingestBitableDeals(db, { records } = {}) {
+export async function ingestBitableDeals(db, { records, fullSnapshot } = {}) {
+  // K92：完整性门控——仅真实全量拉表（未传 records）或显式 fullSnapshot:true 才做删行差集扫描
+  const allowDeleteScan = fullSnapshot === true || records === undefined
   const salesCfg = getSetting(db, 'sales')
   const feishuCfg = getSetting(db, 'im.feishu')
   if (!feishuCfg.appId || !salesCfg.baseToken || !salesCfg.tableId) {
@@ -112,6 +117,22 @@ export async function ingestBitableDeals(db, { records } = {}) {
         db.prepare('UPDATE sales_records SET amount = 0, note = ? WHERE id = ?').run(refund.note, existing.id)
         out.updated++
         continue
+      }
+
+      // K92：误删恢复窄分支——本地行带「删行自动标记」且源行重现且金额 >0 → 还原 amount/note（清标记后下轮走原分支）
+      const amtRaw = fields ? fields['金额'] : undefined
+      if (typeof amtRaw === 'number' && amtRaw > 0) {
+        const srcMsgR = fields['源消息ID']
+        const isPipeR = typeof srcMsgR === 'string' && srcMsgR.trim()
+        const cand = isPipeR
+          ? db.prepare('SELECT id, amount, note FROM sales_records WHERE synced_record_id = ?').get(recordId)
+          : db.prepare('SELECT id, amount, note FROM sales_records WHERE message_id = ?').get(`bt_${recordId}`)
+        if (cand && Number(cand.amount) === 0 && String(cand.note ?? '').includes(AUTO_DELETE_NOTE_TAG)) {
+          const restoredNote = String(fields['备注'] ?? '').trim()
+          db.prepare('UPDATE sales_records SET amount = ?, note = ? WHERE id = ?').run(amtRaw, restoredNote, cand.id)
+          out.updated++
+          continue
+        }
       }
 
       const srcMsg = fields ? fields['源消息ID'] : undefined
@@ -144,6 +165,22 @@ export async function ingestBitableDeals(db, { records } = {}) {
         rec.customerName, rec.customerPhone, rec.payPlatform, rec.tradeNo, rec.selfOwned, rec.distribution,
         rec.note, recordId, Date.now(), Date.now())
       out.inserted++
+    }
+
+    // K92：删行视同退款——仅完整全量快照下，本地已同步（synced_record_id 非空）但源表 record_id 已不存在的未冲销行 → 置 0 打专属标记。
+    // 不删本地行、不改其它列；标记含「已退款」直接命中 salesSummary 排除条件，再次运行因已处退款态而幂等跳过。
+    if (allowDeleteScan) {
+      const currentIds = new Set(rows.map((r) => r && r.recordId).filter(Boolean))
+      const localSynced = db.prepare(
+        "SELECT id, amount, note, synced_record_id FROM sales_records WHERE synced_record_id IS NOT NULL AND NOT (amount = 0 AND note LIKE '%已退款%')"
+      ).all()
+      for (const row of localSynced) {
+        if (currentIds.has(row.synced_record_id)) continue
+        const prev = String(row.note ?? '').trim()
+        const nextNote = (prev ? `${prev}；` : '') + AUTO_DELETE_NOTE
+        db.prepare('UPDATE sales_records SET amount = 0, note = ? WHERE id = ?').run(nextNote, row.id)
+        out.updated++
+      }
     }
     return out
   } catch (e) {
