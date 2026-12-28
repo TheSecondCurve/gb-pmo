@@ -961,6 +961,15 @@ v0.99.7（K89）：表上「目标对象」留空（或填 总计/全组/合计 
 | S86-1 | `parseRefundBitableRow` 严格判定（数字 0 + `已退款` + 有效日期；空 `null`/`'0'`/负数/`不退款`/普通 0 元备注不认，`parseBitableDealRow` 行为不变）；管线与非管线退款仅 UPDATE 已存在行的 `amount`/`note` 不动其它字段；本地无行不新插；幂等重跑 `updated=0`、summary 键集合不变 | `server/test/s86-refund-zero-sync.test.mjs` |
 | S86-2 | `salesSummary` 今日/本月/按助手/按产品计数排除退款冲销行、普通 0 元业务单仍计单；退款行本地保留留痕；`targetProgress` 金额不含退款 | 同上 |
 
+## S87（P0）— 销售（机器人 / 多维表）— 多维表删行视同退款与误删恢复（v0.99.13）
+
+删多维表源行也视为退款：仅在完整全量快照（默认真实拉表或 `fullSnapshot:true`）下，把本地 `synced_record_id` 已同步但源行已不在全量 ID 中的行冲销为 `amount=0` + 专属标记（含 `已退款`，直接命中早报排除条件）；带专属标记的行源 `record_id` 重新出现且金额 >0 时自动还原金额与备注。决策见 design.md K92。
+
+| # | 验收标准 | 对应测试 |
+|---|---|---|
+| S87-1 | 完整快照门控（部分 `records` 无 `fullSnapshot:true` 绝不冲销其它行）；仅冲销 `synced_record_id` 非空且源表缺失、尚未退款冲销的行（未推送行不动、幂等不重写），写 `amount=0` 与专属标记 note，早报单数金额自动排除；不增删行，summary 仍为原 7 键 | `server/test/s87-delete-as-refund.test.mjs` |
+| S87-2 | 带专属标记的冲销行源 `record_id` 重现且金额 >0 时自动还原金额与备注并重新计入早报，重跑幂等；金额 0 / 仍处 K91 退款态不恢复 | 同上 |
+
 ## 必测清单（engineering-standards §4）
 
 | 项 | 对应测试 |
