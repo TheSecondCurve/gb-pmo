@@ -141,19 +141,21 @@ describe('S81-1/S81-2/S81-3 三类分流与日终红线（抽取管线集成）'
     } finally { s.restore() }
   })
 
-  it('S81-2: 日报缺日期 → pending；缺运营账号 → 正常入库归发言人名册名（v0.95.2，K81 修订）', async () => {
-    // 缺日期 → pending（日期仍是关键字段）
-    const items = [msg('om_o4', REPORT.split('\n').filter((l) => !l.startsWith('日期')).join('\n'), 52001)]
+  it('S81-2: 日报缺日期按消息发送时间默认北京日入库（v0.99.11 K90 修订）；缺运营账号 → 正常入库归发言人名册名', async () => {
+    // 缺日期 → K90 修订：以消息发送时间 ts 为锚默认北京当天落库，不再仅因缺日期 pending
+    const sec1 = Math.floor(Date.parse('2026-11-21T23:30:00+08:00') / 1000)
+    const items = [msg('om_o4', REPORT.split('\n').filter((l) => !l.startsWith('日期')).join('\n'), sec1)]
     let s = stubFetch([TOKEN_OK, ['/im/v1/messages', () => ({ code: 0, data: { has_more: false, items } })]])
     const sent = []
     try {
       const r = await runSalesExtraction(ctx.db, { send: (t) => sent.push(t) })
-      expect(r.pending).toBe(1)
-      expect(sent.some((t) => t.includes('日期') && t.includes('补发'))).toBe(true)
+      expect(r.pending).toBe(0)
+      const rowDef = ctx.db.prepare("SELECT account, day FROM ops_reports WHERE day = '2026-11-21' AND account = '漫漫'").get()
+      expect(rowDef).toEqual({ account: '漫漫', day: '2026-11-21' })
     } finally { s.restore() }
     // 缺运营账号 → 不再 pending：归属=发言人名册名（ou_seller_1=漫漫），日期改 11-20 隔离主链
     items.length = 0
-    items.push(msg('om_o5', REPORT.split('\n').filter((l) => !l.startsWith('运营账号')).join('\n').replace('2026年11月19日', '2026年11月20日'), 52002))
+    items.push(msg('om_o5', REPORT.split('\n').filter((l) => !l.startsWith('运营账号')).join('\n').replace('2026年11月19日', '2026年11月20日'), sec1 + 10))
     s = stubFetch([TOKEN_OK, ['/im/v1/messages', () => ({ code: 0, data: { has_more: false, items } })]])
     try {
       const r = await runSalesExtraction(ctx.db, { send: (t) => sent.push(t) })

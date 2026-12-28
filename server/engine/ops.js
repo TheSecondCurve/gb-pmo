@@ -75,7 +75,11 @@ export function listOpsReports(db, { fromDay, toDay, limit = 100 } = {}) {
  * 去重入库：(account, wechatId) 命中部分唯一索引则跳过（返回 null）；无微信号按
  * (account, day, wechatName) 组合查重。返回新插入 id（或 null=重复跳过）。
  */
+/** 假线索名称黑名单（K90，v0.99.11）：模板下移「销售数据/今日成交/目标」被误切为微信名的形态，解析与入库双层拦截。 */
+export const FAKE_LEAD_NAME_RE = /^(?:销售数据|运营数据|业绩数据|今日成交|当日成交|目标|新增好友|来源渠道|朋友圈数量|用户线索|销售总金额)(?:$|\s*[:：]|\s+\S)/
+
 export function insertLeadIfAbsent(db, lead, { messageId, day, account, leadSource = 'scatter' } = {}) {
+  if (lead.wechatName && FAKE_LEAD_NAME_RE.test(String(lead.wechatName).trim())) return null
   const acct = lead.account || account || ''
   if (lead.wechatId) {
     try {
