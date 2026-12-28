@@ -51,6 +51,23 @@ export function parseBitableDealRow(fields) {
   return rec
 }
 
+// K91：退款标记固定词（选「已退款」三字，天然不含于「不退款 / 未退款」中，避开线上「不退款，预存…」备注误伤）
+export const REFUND_MARK = '已退款'
+
+/**
+ * 退款冲销行解析（纯函数，K91 / S86）：金额格元为显式数字 0（空 null 不算，字符串 '0' 不算）+ 备注含「已退款」+ 有效成交日期。
+ * 只返回 amount/note（回写也只写这两列）；不满足条件返回 null。与 parseBitableDealRow 职责分离，S84-1 契约不变。
+ */
+export function parseRefundBitableRow(fields) {
+  if (!fields) return null
+  if (typeof fields['成交日期'] !== 'number') return null
+  const rawAmt = fields['金额']
+  if (typeof rawAmt !== 'number' || rawAmt !== 0) return null
+  const note = String(fields['备注'] ?? '').trim()
+  if (!note.includes(REFUND_MARK)) return null
+  return { amount: 0, note }
+}
+
 /** 比对库内行与位表行的 13 个映射字段是否一致（updated_at 不存在，只比业务字段）。 */
 function sameDeal(row, rec) {
   return row.order_no === rec.orderNo && row.deal_day === rec.dealDay && row.amount === rec.amount
@@ -76,6 +93,27 @@ export async function ingestBitableDeals(db, { records } = {}) {
     const rows = records ?? await bitableListRecords(feishuCfg, salesCfg.baseToken, salesCfg.tableId)
     const out = { attempted: 0, inserted: 0, updated: 0, unchanged: 0, dupSkipped: 0, blankSkipped: 0, pipelineSkipped: 0 }
     for (const { recordId, fields } of rows) {
+      // K91：退款冲销优先分支（金额 0 + 备注含「已退款」）——只冲销本地已存在行，绝不新插 0 元成交；
+      // 管线行按 synced_record_id 找本地行、非管线行按 bt_ 合成键找本地行；只写 amount/note 两列，其余边界不动。
+      const refund = parseRefundBitableRow(fields)
+      if (refund) {
+        const srcMsg = fields['源消息ID']
+        const isPipeline = typeof srcMsg === 'string' && srcMsg.trim()
+        const existing = isPipeline
+          ? db.prepare('SELECT id, amount, note FROM sales_records WHERE synced_record_id = ?').get(recordId)
+          : db.prepare('SELECT id, amount, note FROM sales_records WHERE message_id = ?').get(`bt_${recordId}`)
+        if (!existing) {
+          if (isPipeline) out.pipelineSkipped++
+          else out.blankSkipped++
+          continue
+        }
+        out.attempted++
+        if (Number(existing.amount) === 0 && String(existing.note ?? '') === refund.note) { out.unchanged++; continue }
+        db.prepare('UPDATE sales_records SET amount = 0, note = ? WHERE id = ?').run(refund.note, existing.id)
+        out.updated++
+        continue
+      }
+
       const srcMsg = fields ? fields['源消息ID'] : undefined
       if (typeof srcMsg === 'string' && srcMsg.trim()) { out.pipelineSkipped++; continue }
       const rec = parseBitableDealRow(fields)

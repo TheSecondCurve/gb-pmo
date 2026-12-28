@@ -91,21 +91,26 @@ export function listUnsyncedSalesRecords(db, { limit = 50 } = {}) {
 export function salesSummary(db, { day = today() } = {}) {
   const monthStart = monthStartOf(day)
   const one = (sql, ...args) => db.prepare(sql).get(...args)
+  // K91：退款冲销行（amount=0 且 note 含「已退款」）不计成交单数/明细笔数；金额本已为 0，SUM 不受影响
   const t = one(
-    'SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS amount FROM sales_records WHERE deal_day = ?'
-  , day)
+    `SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS amount FROM sales_records
+     WHERE deal_day = ? AND NOT (amount = 0 AND note LIKE ?)`
+  , day, '%已退款%')
   const m = one(
-    'SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS amount FROM sales_records WHERE deal_day >= ? AND deal_day <= ?'
-  , monthStart, day)
+    `SELECT COUNT(*) AS n, COALESCE(SUM(amount), 0) AS amount FROM sales_records
+     WHERE deal_day >= ? AND deal_day <= ? AND NOT (amount = 0 AND note LIKE ?)`
+  , monthStart, day, '%已退款%')
   const byAssistant = camelizeRows(db.prepare(
     `SELECT assistant, COUNT(*) AS n, SUM(amount) AS amount FROM sales_records
-     WHERE deal_day >= ? AND deal_day <= ? GROUP BY assistant ORDER BY amount DESC`
-  ).all(monthStart, day)).map((r) => ({ ...r, assistant: r.assistant || '（未填）' }))
+     WHERE deal_day >= ? AND deal_day <= ? AND NOT (amount = 0 AND note LIKE ?)
+     GROUP BY assistant ORDER BY amount DESC`
+  ).all(monthStart, day, '%已退款%')).map((r) => ({ ...r, assistant: r.assistant || '（未填）' }))
   // 本月按产品成交明细（S79-5 用户拍板：日报展示产品分布，不做小助手排行；本月累计的分解口径）
   const byProduct = camelizeRows(db.prepare(
     `SELECT product, COUNT(*) AS n, SUM(amount) AS amount FROM sales_records
-     WHERE deal_day >= ? AND deal_day <= ? GROUP BY product ORDER BY amount DESC`
-  ).all(monthStart, day)).map((r) => ({ ...r, product: r.product || '（未填）' }))
+     WHERE deal_day >= ? AND deal_day <= ? AND NOT (amount = 0 AND note LIKE ?)
+     GROUP BY product ORDER BY amount DESC`
+  ).all(monthStart, day, '%已退款%')).map((r) => ({ ...r, product: r.product || '（未填）' }))
   // 待补发数按「今日」窗口（北京日零点起）：sales_messages.ts 是 epoch 毫秒
   const dayStartMs = Date.parse(`${day}T00:00:00+08:00`)
   const nextDayMs = dayStartMs + 86400000
