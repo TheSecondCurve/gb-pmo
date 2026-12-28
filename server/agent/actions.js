@@ -68,6 +68,18 @@ export const ACTIONS = {
     adminOnly: true,
     run: async (params, ctx) => tasks.resetChannelCursor(ctx.db, Number(params.channelId), { days: params.days }, ctx.member.id),
   },
+  // 历史 pending 日报重放（S85-5，v0.99.11，K90）：仅确定性模板日报、禁 LLM、dryRun 事务回滚预演、默认不发群消息；仅 admin PAT
+  replay_sales_pending: {
+    adminOnly: true,
+    run: async (params, ctx) =>
+      (await import('../brain/salesExtract.js')).replayPendingSalesMessages(ctx.db, { ...(params || {}), llm: ctx.llm ?? undefined }),
+  },
+  // 手动触发非管线行位表回灌（S85-5，v0.99.11）：与每日 08:45 salesBitableSync 同引擎同幂等口径；仅 admin PAT
+  run_sales_bitable_sync: {
+    adminOnly: true,
+    run: async (params, ctx) =>
+      (await import('../brain/salesBitableSync.js')).ingestBitableDeals(ctx.db),
+  },
 }
 
 /** 机器人开放的动作子集（S20）：触发类全员，配置类走 web/Agent 通道，不经机器人。 */

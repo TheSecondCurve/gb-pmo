@@ -30,7 +30,7 @@ client.sh action generate_person_digest '{}'
 | 指标 | `GET /api/v1/agent/metrics` | 指标目录（定义卡） |
 | 指标取数 | `POST /api/v1/agent/metrics/query` `{"metric":"<id>","params":{}}` | **指标类问题优先走这里**；自算 SQL 与端点不一致时以端点为准 |
 | 触发 | `POST /api/v1/agent/actions` | 白名单（触发类）：trigger_extraction / generate_project_digest / generate_person_digest / push_report |
-| 配置（S17-10） | `POST /api/v1/agent/actions` | 白名单（配置类，**仅系统管理员 PAT**，成员 403）：upsert_channel / delete_channel / put_setting / reset_channel_cursor / delete_project |
+| 配置（S17-10） | `POST /api/v1/agent/actions` | 白名单（配置类，**仅系统管理员 PAT**，成员 403）：upsert_channel / delete_channel / put_setting / reset_channel_cursor / delete_project / replay_sales_pending / run_sales_bitable_sync（后两项见 S85） |
 | 任务清单起草（S17-9，v0.18） | `POST /api/v1/agent/actions` | `draft_task_list`（write scope 即可，成员可用）：LLM 产任务清单草稿，**不落库**，供立项/类型编辑参考 |
 | 任务删除（S36，v0.40） | `POST /api/v1/agent/actions` | `delete_task`（write scope 即可，成员可用）：任务软删留痕；**删任务一律走此 action，不要手写 UPDATE/DELETE tasks** |
 | AI 初始分配（S39，v0.42；S44，v0.45 异步化；S64，v0.69 extra） | `POST /api/v1/agent/actions` | `draft_init_assignments`（可带 `extra`=本次追加要求）启动草案作业返回 draftId（不落库）→ `GET /api/v1/agent/draft-init-assignments/:draftId?projectId=` 轮询（read scope 即可）→ `apply_init_assignments` 同事务批量落库（write scope；**信任边界限定例外**：初始化分配可直写，仅限该 action） |
@@ -42,6 +42,8 @@ client.sh action generate_person_digest '{}'
 - `put_setting` `{key, value}`（key ∈ thresholds / push / scheduler / llm / chat / im.feishu / im.wecom / backup；scheduler 含 cron 与每任务 enabled 开关（信息更新对齐/预警/日报/项目日历同步/数据库备份），非法值 400 并指明字段；llm 按类别分开存储：value 传 `{provider, apiKey?, baseUrl?, model?}`，只作用于该类别子配置、其他类别不覆盖，provider=当前生效类别，S17-11 v0.15；backup=S3 兼容备份存储 `{endpoint, region?, bucket, accessKeyId, secretAccessKey, prefix?, pathStyle?, keepCount?}`（阿里云 OSS / Cloudflare R2 / MinIO，定时快照异地备份，S34））
 - `draft_task_list` `{name, description?}` → `{tasks: [...]}`（LLM 按名称+说明产任务清单草稿，**不落库**；v0.18 起成员 write scope 可用。原 create_template / draft_template_tasks 已随任务模板对象裁撤移除——项目类型内嵌任务清单（project_type_tasks），类型创建走提议确认、配置台维护）
 - `reset_channel_cursor` `{channelId, days?}`（默认 7，1~90；重置后下次抽取回看 N 天，重放会追加新事件流）
+- `replay_sales_pending` `{dryRun?, messageIds?, limit?, sendToGroup?, sync?, today?}`（S85，v0.99.11，K90；**仅系统管理员 write PAT**）：重放历史 `pending_fields` 中的**确定性模板运营日报**（`parseOpsReports` 命中且非示范模板；**禁用 LLM**，非确定性闲聊即使点名 `messageIds` 也只记入 `skipped` 不落日报）；原地更新原 `sales_messages` 行（不新增行、不动游标），同 (account,day) 走修订覆盖；`dryRun: true` 用事务回滚预演（零落库、不发消息、不同步位表，但返回预演计数与 `notices`）；默认 `sendToGroup=false` 不向群里补发历史提醒、`sync=true` 重放后补推多维表运营/成交表
+- `run_sales_bitable_sync` `{}`（S85，v0.99.11；**仅系统管理员 write PAT**）：手动执行一次位表非管线行回灌入库（与每日 08:45 `salesBitableSync` 同引擎同幂等口径，结果含 attempted/inserted/updated/dupSkipped/blankSkipped/pipelineSkipped）
 - `delete_task` `{id}`（S36，v0.40：任务软删——行保留、`deleted_at` 落值、落 `task.delete` 审计；任务参考资料一并软删，更新记录与讨论面历史事件保留；已删任务从列表/盘点/未指派/逾期/指标等一切读侧退出，结项校验不计；任务不存在/已删 404，项目结项/取消 409）
 - `delete_project` `{id}`（S37，v0.41：**项目硬删除**——物理抹除项目及任务/事件/里程碑/参考资料/渠道绑定/日历映射全部数据，**不可恢复**；仅系统管理员 PAT；任意状态可直接删；唯一痕迹=`project.hardDelete` 审计快照。与「取消」的业务终态留痕语义不同，抹数据才用；不要经 SQL 端点手写 DELETE projects——FK 约束会拒绝且绕开审计）
 - `draft_init_assignments` `{projectId, extra?}` → `{draftId, status:'running'}`（S39/v0.42，S44/v0.45 异步化，S64/v0.69 extra：LLM 按「类型初始化提示词 `project_types.init_prompt` → 项目补充要求 `projects.init_extra` → 本次追加 `extra`」三层要求 + 未完成任务清单 + 在职成员名册产草案（未配置层跳过），**不落库**；extra ≤2000 字；GLM 大输出要约 1~2 分钟，**必须轮询**）
@@ -82,6 +84,7 @@ client.sh action generate_person_digest '{}'
 | max_parallel_projects | INTEGER |  |
 | role | TEXT | admin | member |
 | status | TEXT | active | offboarded |
+| created_at | INTEGER |  |
 | updated_at | INTEGER |  |
 
 ### sessions
@@ -90,6 +93,7 @@ client.sh action generate_person_digest '{}'
 |---|---|---|
 | id | TEXT |  |
 | member_id | INTEGER |  |
+| created_at | INTEGER |  |
 | expires_at | INTEGER |  |
 
 ### tokens
@@ -102,6 +106,7 @@ client.sh action generate_person_digest '{}'
 | token_prefix | TEXT |  |
 | token_hash | TEXT |  |
 | scope | TEXT | read | write |
+| created_at | INTEGER |  |
 | expires_at | INTEGER |  |
 | revoked_at | INTEGER |  |
 | revoked_by | INTEGER |  |
@@ -122,6 +127,8 @@ client.sh action generate_person_digest '{}'
 | actual_start_date | TEXT |  |
 | actual_end_date | TEXT |  |
 | closeout_summary | TEXT |  |
+| created_by | INTEGER |  |
+| created_at | INTEGER |  |
 | updated_at | INTEGER |  |
 | project_type_id | INTEGER |  |
 | init_extra | TEXT |  |
@@ -141,6 +148,7 @@ client.sh action generate_person_digest '{}'
 | plan_end_date | TEXT |  |
 | actual_end_date | TEXT |  |
 | source | TEXT | template|manual|extraction|suggestion |
+| created_at | INTEGER |  |
 | updated_at | INTEGER |  |
 | deleted_at | INTEGER |  |
 | kind | TEXT |  |
@@ -158,6 +166,7 @@ client.sh action generate_person_digest '{}'
 | plan_date | TEXT |  |
 | actual_date | TEXT |  |
 | status | TEXT | planned|met|missed|cancelled |
+| created_at | INTEGER |  |
 | updated_at | INTEGER |  |
 
 ### channels
@@ -172,6 +181,7 @@ client.sh action generate_person_digest '{}'
 | project_id | INTEGER |  |
 | cursor | TEXT |  |
 | last_pull_at | INTEGER |  |
+| created_at | INTEGER |  |
 | updated_at | INTEGER |  |
 
 ### project_events
@@ -181,6 +191,7 @@ client.sh action generate_person_digest '{}'
 | id | INTEGER |  |
 | project_id | INTEGER |  |
 | business_time | INTEGER | 消息发生/业务时间 |
+| created_at | INTEGER | 系统时间（抽取时间） |
 | nature | TEXT | record|suggestion |
 | event_type | TEXT | progress|risk|decision|blocker|schedule_change|status_change|suggestion|owner_change |
 | summary | TEXT |  |
@@ -216,6 +227,7 @@ client.sh action generate_person_digest '{}'
 | content | TEXT |  |
 | status | TEXT | open|routed|discarded |
 | routed_project_id | INTEGER |  |
+| created_at | INTEGER |  |
 
 ### pushes
 
@@ -229,6 +241,7 @@ client.sh action generate_person_digest '{}'
 | body | TEXT |  |
 | channel_platform | TEXT |  |
 | status | TEXT | sent|failed|skipped |
+| created_at | INTEGER |  |
 | error | TEXT |  |
 | message_id | TEXT |  |
 | group_key | TEXT |  |
@@ -252,6 +265,7 @@ client.sh action generate_person_digest '{}'
 | object_type | TEXT |  |
 | object_id | TEXT |  |
 | detail | TEXT | JSON |
+| created_at | INTEGER |  |
 
 ### migrations_meta
 
@@ -269,6 +283,7 @@ client.sh action generate_person_digest '{}'
 | name | TEXT |  |
 | description | TEXT |  |
 | status | TEXT | active | disabled |
+| created_at | INTEGER |  |
 | updated_at | INTEGER |  |
 | init_prompt | TEXT |  |
 
@@ -280,6 +295,7 @@ client.sh action generate_person_digest '{}'
 | task_id | INTEGER |  |
 | member_id | INTEGER |  |
 | content | TEXT |  |
+| created_at | INTEGER |  |
 
 ### bot_commands
 
@@ -299,6 +315,7 @@ client.sh action generate_person_digest '{}'
 | result | TEXT |  |
 | llm_calls | INTEGER |  |
 | duration_ms | INTEGER |  |
+| created_at | INTEGER |  |
 
 ### bot_bind_codes
 
@@ -309,6 +326,7 @@ client.sh action generate_person_digest '{}'
 | code_hash | TEXT |  |
 | expires_at | INTEGER |  |
 | used_at | INTEGER |  |
+| created_at | INTEGER |  |
 
 ### calendar_sync
 
@@ -329,6 +347,8 @@ client.sh action generate_person_digest '{}'
 | title | TEXT | 名称（如「部署 SOP」「验收知识库」） |
 | url | TEXT | 链接（http/https；飞书文档/wiki 均可） |
 | note | TEXT | 备注（可选：适用时机/范围） |
+| created_by | INTEGER |  |
+| created_at | INTEGER |  |
 | deleted_at | INTEGER | 软删时刻（NULL=在用） |
 
 ### chat_sessions
@@ -338,6 +358,7 @@ client.sh action generate_person_digest '{}'
 | id | INTEGER |  |
 | member_id | INTEGER |  |
 | title | TEXT |  |
+| created_at | INTEGER |  |
 | updated_at | INTEGER | 最后活跃时刻（列表排序） |
 | deleted_at | INTEGER | 软删时刻（NULL=在用） |
 
@@ -350,6 +371,7 @@ client.sh action generate_person_digest '{}'
 | role | TEXT | user / assistant |
 | content | TEXT |  |
 | meta | TEXT | JSON：{result, llmCalls, queries, sql[], eventId?, writeKind?} |
+| created_at | INTEGER |  |
 
 ### proposals
 
@@ -363,6 +385,7 @@ client.sh action generate_person_digest '{}'
 | proposed_by | INTEGER |  |
 | decided_by | INTEGER |  |
 | decided_at | INTEGER |  |
+| created_at | INTEGER |  |
 
 ### project_type_tasks
 
@@ -410,6 +433,7 @@ client.sh action generate_person_digest '{}'
 | duration_ms | INTEGER |  |
 | ok | INTEGER | 1 成功 / 0 失败（error 记摘要） |
 | error | TEXT |  |
+| created_at | INTEGER |  |
 
 ### im_buffer
 
@@ -424,6 +448,7 @@ client.sh action generate_person_digest '{}'
 | text | TEXT |  |
 | ts | INTEGER | 消息时刻（epoch 毫秒） |
 | consumed_at | INTEGER | 抽取排干时刻；NULL=待消费 |
+| created_at | INTEGER |  |
 | quote_text | TEXT |  |
 | quote_speaker_id | TEXT |  |
 
@@ -437,6 +462,8 @@ client.sh action generate_person_digest '{}'
 | node_token | TEXT | wiki 节点 token（绑定目标页面） |
 | obj_token | TEXT | get_node 换出的 document_id（docx 写入用） |
 | title | TEXT | 页面标题（展示/回执用） |
+| created_by | INTEGER |  |
+| created_at | INTEGER |  |
 | updated_at | INTEGER |  |
 
 ### wiki_archive_runs
@@ -455,6 +482,8 @@ client.sh action generate_person_digest '{}'
 | first_block_id | TEXT | 本次生成区首块 block_id（幂等替换锚点） |
 | page_url | TEXT | 完成后页面可点链接 |
 | error | TEXT | failed 时中文原因 |
+| created_by | INTEGER |  |
+| created_at | INTEGER |  |
 | finished_at | INTEGER |  |
 | file_count | INTEGER |  |
 | skipped_files | TEXT |  |
@@ -471,6 +500,7 @@ client.sh action generate_person_digest '{}'
 | ok | INTEGER |  |
 | summary | TEXT |  |
 | member_id | INTEGER |  |
+| created_at | INTEGER |  |
 
 ### task_day_records
 
@@ -483,6 +513,7 @@ client.sh action generate_person_digest '{}'
 | note | TEXT | 当日执行备注（≤200 字，记录型字段） |
 | operator_member_id | INTEGER |  |
 | source | TEXT | web | bot（打卡来源通道） |
+| created_at | INTEGER |  |
 | updated_at | INTEGER |  |
 | operator_external_id | INTEGER |  |
 
@@ -509,6 +540,7 @@ client.sh action generate_person_digest '{}'
 | source | TEXT | bot（群报单）| manual（人工录入，预留） |
 | synced_record_id | TEXT | 多维表格 record_id（NULL = 未同步/失败待补推，S79-6） |
 | synced_at | INTEGER |  |
+| created_at | INTEGER |  |
 | vouchers | TEXT |  |
 | voucher_tokens | TEXT |  |
 
@@ -522,6 +554,7 @@ client.sh action generate_person_digest '{}'
 | display_name | TEXT | 群昵称/显示名（初始化灌入，人工核对辅助） |
 | status | TEXT |  |
 | bound_at | INTEGER | confirmed 时刻 |
+| created_at | INTEGER |  |
 | updated_at | INTEGER |  |
 
 ### ops_reports
@@ -545,6 +578,7 @@ client.sh action generate_person_digest '{}'
 | revision | INTEGER | 修订次数（重发=修正覆盖） |
 | synced_record_id | TEXT | 多维表格行（修订后置空待 upsert） |
 | synced_at | INTEGER |  |
+| created_at | INTEGER |  |
 | updated_at | INTEGER |  |
 
 ### ops_leads
@@ -562,8 +596,9 @@ client.sh action generate_person_digest '{}'
 | lead_source | TEXT |  |
 | raw_text | TEXT |  |
 | synced_record_id | TEXT |  |
+| created_at | INTEGER |  |
 
-### sales_messages_v2
+### sales_messages
 
 | 列 | 类型 | 说明 |
 |---|---|---|
@@ -575,6 +610,7 @@ client.sh action generate_person_digest '{}'
 | ts | INTEGER |  |
 | status | TEXT |  |
 | detail | TEXT |  |
+| created_at | INTEGER |  |
 
 ### external_users
 
@@ -589,6 +625,7 @@ client.sh action generate_person_digest '{}'
 | bound_at | INTEGER | 最近一次加入时刻 |
 | revoked_at | INTEGER | 吊销时刻（NULL=未吊销或已重新加入） |
 | revoked_by | INTEGER | 吊销操作人 |
+| created_at | INTEGER |  |
 | updated_at | INTEGER |  |
 
 ### project_invites
@@ -604,6 +641,8 @@ client.sh action generate_person_digest '{}'
 | expires_at | INTEGER | 过期时刻（签发后 24 小时） |
 | revoked_at | INTEGER | 停用时刻（NULL=有效） |
 | revoked_by | INTEGER | 停用操作人 |
+| created_by | INTEGER | 签发人（项目牵头人或管理员） |
+| created_at | INTEGER |  |
 
 ## 枚举（值 ↔ 中文 label，双向对齐）
 
