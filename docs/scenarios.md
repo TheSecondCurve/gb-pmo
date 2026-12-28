@@ -952,6 +952,15 @@ v0.99.7（K89）：表上「目标对象」留空（或填 总计/全组/合计 
 | S85-5 | `replay_sales_pending` 与 `run_sales_bitable_sync` 均为 `adminOnly` action（成员 PAT 403、read scope 403、不进 `BOT_ACTIONS`）；重放仅收 `pending_fields` 中 `parseOpsReports` 确定性 `matched && !isTemplate` 的消息、禁用 LLM（闲聊点名也跳过记 `skipped`）；`dryRun:true` 事务回滚零落库零外发；真实重放原地更新原行不增 `sales_messages` 行、游标不变、默认 `sendToGroup=false` 不发群消息只回 `notices`、同 `(account,day)` upsert 幂等、默认触发位表同步；`run_sales_bitable_sync` 透传回灌结果 | 同上 |
 | S85-6 | `gen-skill-schema.mjs` 正确保留 `created_at` 列与 `RENAME TO` 改名；`SKILL.md` 含 `sales_messages` 全 9 列（含 `created_at`）无 `sales_messages_v2`，`check:skill` 通过 | 同上 |
 
+## S86（P0）— 销售（机器人 / 多维表）— 退款「金额改 0 + 已退款备注」自动回写冲销与统计排除（v0.99.12）
+
+退款统一在多维表《成交登记总表》原行「金额改 0、备注写 `已退款`」（不删行）。回灌优先识别退款行，只冲销本地已存在记录（管线按 `synced_record_id`、非管线按 `bt_<recordId>`），只写 `amount`/`note` 两列且幂等；早报单数与产品明细计数排除退款冲销行（金额本已为 0）。决策见 design.md K91。
+
+| # | 验收标准 | 对应测试 |
+|---|---|---|
+| S86-1 | `parseRefundBitableRow` 严格判定（数字 0 + `已退款` + 有效日期；空 `null`/`'0'`/负数/`不退款`/普通 0 元备注不认，`parseBitableDealRow` 行为不变）；管线与非管线退款仅 UPDATE 已存在行的 `amount`/`note` 不动其它字段；本地无行不新插；幂等重跑 `updated=0`、summary 键集合不变 | `server/test/s86-refund-zero-sync.test.mjs` |
+| S86-2 | `salesSummary` 今日/本月/按助手/按产品计数排除退款冲销行、普通 0 元业务单仍计单；退款行本地保留留痕；`targetProgress` 金额不含退款 | 同上 |
+
 ## 必测清单（engineering-standards §4）
 
 | 项 | 对应测试 |
