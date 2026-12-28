@@ -67,6 +67,9 @@ const OPS_MATCHERS = Object.entries(OPS_FIELD_ALIASES)
 const OPS_LEADS_HEADER = /^\s*(?:有效询单线索|询单线索|用户线索)/
 const OPS_TITLE_RE = /运营数据|每日汇报|助手号/
 const OPS_TEMPLATE_DECL_RE = /(?:汇报|日报|新的?)模板|示范模板|示例模板|模板如下|按(?:照)?(?:这个|以下)(?:新的?)?模板/
+// K90：整行裸日期（剥 HTML <p> 与行首序号后整行只含日期，可带空白）；非线索停止行（简化模板「销售数据/今日成交/目标」等）
+const BARE_DAY_LINE_RE = /^\s*(\d{4}\s*[-./年]\s*\d{1,2}\s*[-./月]\s*\d{1,2}\s*日?)\s*$/
+const OPS_NONLEAD_STOP_RE = /(?:^(?:销售数据|运营数据|业绩数据|运营总结)$|^今日成交|^当日成交|^成交合计|^目标(?:\s|[:：]|$|[0-9０-９一二三四五六七八九十百千万])|^(?:来源渠道|新增好友|新加好友|销售产品|被动触达|主动触达)\s*[:：]?|^朋友圈数量?\s*[:：]?)/
 
 /** 日期归一复用报单实现（v0.95.4 起单一真相源——大容忍归一器在 salesParser.parseDealDate）。 */
 export { parseDealDate } from './salesParser.js'
@@ -185,9 +188,19 @@ export function parseOpsReports(text, opts = {}) {
   const segments = []
   let cur = null
   let inLeads = false
-  const ensure = () => cur || (cur = { raw: {}, leadLines: [] }, segments.push(cur), cur)
-  for (const line of s.split(/\n/)) {
-    const clean = stripOpsLinePrefix(line)
+  let pendingInheritedDay // 切段时传给下一新建段的继承日期（存独立字段，不写入 raw.day）
+  const ensure = () => {
+    if (!cur) {
+      cur = { raw: {}, leadLines: [], inheritedDay: pendingInheritedDay }
+      pendingInheritedDay = undefined
+      segments.push(cur)
+    }
+    return cur
+  }
+  for (const rawLine of s.split(/\n/)) {
+    // K90：裸日期必须在 stripOpsLinePrefix 剥行首序号【之前】判——否则「2026.12.25」的「2026.」会被当数字序号剥掉年份
+    const rawBare = String(rawLine ?? '').trim().replace(/^\*\*|\*\*$/g, '').trim().match(BARE_DAY_LINE_RE)
+    const clean = stripOpsLinePrefix(rawLine)
     if (OPS_LEADS_HEADER.test(clean)) { ensure(); inLeads = true; continue }
     let hit = null
     let val = ''
@@ -196,13 +209,27 @@ export function parseOpsReports(text, opts = {}) {
       if (m) { hit = key; val = m[1].trim(); break }
     }
     if (hit) {
-      // 本段已出现过同名字段（日期/运营账号）= 下一份汇报的起点（一人多号合并发）
-      if (cur && ((hit === 'day' && 'day' in cur.raw) || (hit === 'account' && 'account' in cur.raw))) cur = null
+      // 本段已出现过显式同名锚点字段（日期/运营账号）= 下一份汇报的起点（继承的 inheritedDay 不在 raw 里，不触发误切）
+      if (cur && ((hit === 'day' && 'day' in cur.raw) || (hit === 'account' && 'account' in cur.raw))) {
+        const prevDay = 'day' in cur.raw ? cur.raw.day : cur.inheritedDay
+        cur = null
+        pendingInheritedDay = prevDay
+      }
       ensure().raw[hit] = val
       inLeads = false // 线索区块遇已知字段行即结束
       continue
     }
-    if (inLeads && /\S/.test(clean) && !/^[-—=]{3,}$/.test(clean)) ensure().leadLines.push(clean)
+    // K90：整行裸日期作为当前段日期（显式「日期：」标签优先不覆盖）；裸日期行不进线索
+    const bm = rawBare || clean.match(BARE_DAY_LINE_RE)
+    if (bm) {
+      const seg = ensure()
+      if (seg.raw.day === undefined) seg.raw.day = bm[1]
+      inLeads = false
+      continue
+    }
+    // K90：线索区块遇非线索停止词立即结束，停止行本身不入线索
+    if (inLeads && OPS_NONLEAD_STOP_RE.test(clean)) { inLeads = false; continue }
+    if (inLeads && /\S/.test(clean) && !/^[-—=]{3,}$/.test(clean) && !/^\d{1,4}[xX]?$/.test(clean)) ensure().leadLines.push(clean)
   }
 
   const todayStr = opts.today ?? today()
@@ -213,8 +240,9 @@ export function parseOpsReports(text, opts = {}) {
     const fieldLineCount = Object.keys(raw).length
     const hasExclusive = Object.keys(raw).some((k) => OPS_EXCLUSIVE_KEYS.has(k))
     if (!(fieldLineCount >= 2 && (hasExclusive || 'day' in raw))) continue
+    const dayRaw = raw.day !== undefined ? raw.day : seg.inheritedDay
     const fields = {
-      day: raw.day !== undefined ? parseDealDate(raw.day, { today: todayStr }) : null, // v0.95.4：复用大容忍归一器
+      day: dayRaw !== undefined && dayRaw !== null ? parseDealDate(dayRaw, { today: todayStr }) : null, // v0.95.4：复用大容忍归一器；K90：raw.day 缺席回退继承日期
       account: normalizeAssistant(raw.account),
       reportedAmount: raw.reportedAmount !== undefined ? parseAmount(raw.reportedAmount) : null,
       products: String(raw.products ?? '').trim(),

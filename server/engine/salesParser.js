@@ -6,10 +6,14 @@ import { today, addDays, dayDiff, isCalendarDay } from '../db/time.js'
 
 // —— 名册归一（迁移存量时实证的清洗规则；归一失败保留原值，新名册自然生长）——
 
-// 小助手名剥括号注释：「漫漫（气球）」→「漫漫」、「小光（慢持）」→「小光」
+// 小助手名/账号名归一：剥括号注释（含未闭合尾巴）+ 剥「闪光少女/闪光」前缀（K90，v0.99.11）：
+// 「漫漫（气球）」→「漫漫」、「小光（慢持）」→「小光」、「闪光少女-大发（12 月京杭线下」→「大发」、「闪光少女典典」→「典典」
 export function normalizeAssistant(raw) {
-  const s = String(raw ?? '').trim().replace(/（[^）]*）|\([^)]*\)/g, '').trim()
-  return s
+  const s = String(raw ?? '').trim()
+  if (!s) return ''
+  const t = s.replace(/（[^）]*）|\([^)]*\)/g, '').replace(/[（(][^）)]*$/, '').trim()
+  const stripped = t.replace(/^(?:闪光少女|闪光)\s*[-—_]?\s*/, '').trim()
+  return stripped || t
 }
 
 // 产品名归一：存量 24 种写法 → 规范名（全半角括号/年份缩写/简称）；未命中保留 trim 原值
@@ -62,6 +66,7 @@ export function parseAmount(raw) {
     .replace(/[¥￥,，\s元]/gi, '')
     .trim()
   if (!s) return null
+  if (/^0[xXＸｘ]{1,3}$/.test(s)) return 0 // K90：「0X」手误占位按 0 计
   const m = s.match(/^(\d+(?:\.\d+)?)(万|w|W)?$/)
   if (!m) return null
   const n = Number(m[1])
