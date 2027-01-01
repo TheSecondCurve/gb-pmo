@@ -1387,3 +1387,85 @@ describe('S82 项目级外部身份与邀请码（v0.97）', () => {
     expect(screen.queryByRole('button', { name: '停用' })).toBeNull()
   })
 })
+
+describe('S89 常驻外部用户（v0.99.15）', () => {
+  const json = (data: unknown, status = 200) => new Response(JSON.stringify(data), { status })
+  const row = (over: Partial<import('./types').StandingExternalUserRow>): import('./types').StandingExternalUserRow =>
+    ({ id: 1, platform: 'feishu', openId: 'ou_joy', name: 'Joy', status: 'active', revokedAt: null, createdAt: 1760000000000, updatedAt: 1760000000000, activeProjects: 2, ...over })
+  beforeEach(() => { cleanup(); vi.restoreAllMocks() })
+
+  it('S89-6a: 配置台「项目管理→常驻外部用户」——名单 / 在跑项目数 / 停用与恢复 / 新增带入称呼与 open_id / 补绑全部', async () => {
+    location.hash = '#/admin/project/external-users'
+    const sFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input); const method = init?.method ?? 'GET'
+      if (url.includes('/api/v1/auth/me')) return json({ member: { id: 1, name: '甲', role: 'admin' } })
+      if (url.includes('/api/v1/admin/standing-external-users/backfill') && method === 'POST') return json({ bound: 3 })
+      if (url.includes('/api/v1/admin/standing-external-users') && method === 'POST') return json({ standing: row({ id: 3, name: '真实Reality', openId: 'ou_reality' }), bound: 4 }, 201)
+      if (url.includes('/api/v1/admin/standing-external-users')) return json({ standingExternalUsers: [row({ id: 1 }), row({ id: 2, name: '临时合作', openId: 'ou_temp', status: 'revoked', activeProjects: 0, revokedAt: 1760000000000 })] })
+      return json({})
+    })
+    globalThis.fetch = sFetch as unknown as typeof fetch
+    render(<StoreProvider><Admin section="project" tab="external-users" /></StoreProvider>)
+    const list = await screen.findByTestId('standing-external-user-list')
+    expect(await within(list).findByText('Joy')).toBeTruthy()
+    expect(within(list).getAllByText('有效')).toHaveLength(1)
+    expect(within(list).getByText('在跑项目 2')).toBeTruthy()
+    expect(within(list).getByText('已停用')).toBeTruthy()
+    expect(within(list).getByRole('button', { name: '停用' })).toBeTruthy()
+    expect(within(list).getByRole('button', { name: '恢复' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: '补绑全部在跑项目' })).toBeTruthy()
+    // 新增：称呼 + open_id → POST
+    fireEvent.change(screen.getByLabelText('常驻称呼'), { target: { value: '真实Reality' } })
+    fireEvent.change(screen.getByLabelText('常驻 open_id'), { target: { value: ' ou_reality ' } })
+    fireEvent.click(screen.getByRole('button', { name: '新增并绑定在跑项目' }))
+    await waitFor(() => {
+      const calls = sFetch.mock.calls as unknown as Array<[RequestInfo | URL, RequestInit?]>
+      const call = calls.find(([u, init]) => String(u).endsWith('/api/v1/admin/standing-external-users') && init?.method === 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String(call?.[1]?.body))).toEqual({ platform: 'feishu', openId: 'ou_reality', name: '真实Reality' })
+    })
+    fireEvent.click(screen.getByRole('button', { name: '补绑全部在跑项目' }))
+    await waitFor(() => {
+      const calls = sFetch.mock.calls as unknown as Array<[RequestInfo | URL, RequestInit?]>
+      expect(calls.some(([u, init]) => String(u).includes('/standing-external-users/backfill') && init?.method === 'POST')).toBe(true)
+    })
+  })
+
+  it('S89-6b: 项目页「外部用户」行「设为常驻」——仅管理员可见，点击带入该行称呼与 open_id', async () => {
+    const detail = { id: 1, name: '项目甲', templateCode: 'lianmai_365', projectTypeId: 1, typeName: '365连麦',
+      status: 'active', priority: 'medium', leadMemberId: 1, leadName: '张三', clientName: null,
+      planStartDate: null, planEndDate: null, daysToDelivery: null, tasksTotal: 0, tasksDone: 0, tasks: [], milestones: [] }
+    let role = 'admin'
+    const pFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input); const method = init?.method ?? 'GET'
+      if (url.startsWith('/api/v1/auth/me')) return json({ member: { id: 1, name: '甲', role } })
+      if (url.includes('/api/v1/admin/standing-external-users') && method === 'POST') return json({ standing: row({ id: 1, name: '王老师', openId: 'ou_wang' }), bound: 5 }, 201)
+      if (url.includes('/external-users/invites')) return json({ invites: [] })
+      if (url.includes('/external-users')) return json({ externalUsers: [{ id: 2, projectId: 1, platform: 'feishu', openId: 'ou_wang', name: '王老师', status: 'active', boundAt: 1760000000000, revokedAt: null, createdAt: 1760000000000, updatedAt: 1760000000000 }] })
+      if (url.startsWith('/api/v1/projects/1/events')) return json({ events: [] })
+      if (url.startsWith('/api/v1/projects/1')) return json(detail)
+      if (url.startsWith('/api/v1/members')) return json({ members: [{ id: 1, name: '张三', status: 'active' }] })
+      if (url.startsWith('/api/v1/channels')) return json({ channels: [] })
+      return json({ tasks: [] })
+    })
+    globalThis.fetch = pFetch as unknown as typeof fetch
+    render(<StoreProvider><ProjectDetail id={1} /></StoreProvider>)
+    const list = await screen.findByTestId('external-user-list')
+    expect(await within(list).findByText('王老师')).toBeTruthy()
+    const setBtn = within(list).getByRole('button', { name: '设为常驻' })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    fireEvent.click(setBtn)
+    await waitFor(() => {
+      const calls = pFetch.mock.calls as unknown as Array<[RequestInfo | URL, RequestInit?]>
+      const call = calls.find(([u, init]) => String(u).endsWith('/api/v1/admin/standing-external-users') && init?.method === 'POST')
+      expect(call).toBeTruthy()
+      expect(JSON.parse(String(call?.[1]?.body))).toEqual({ platform: 'feishu', openId: 'ou_wang', name: '王老师' })
+    })
+    // 普通成员：无「设为常驻」入口
+    cleanup(); role = 'member'
+    render(<StoreProvider><ProjectDetail id={1} /></StoreProvider>)
+    const list2 = await screen.findByTestId('external-user-list')
+    expect(await within(list2).findByText('王老师')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '设为常驻' })).toBeNull()
+  })
+})

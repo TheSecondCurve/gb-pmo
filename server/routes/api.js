@@ -18,6 +18,7 @@ import { llmUsage } from '../engine/llmUsage.js' // S47 LLM 用量
 import { myTasksBoard } from '../engine/statusBoard.js' // S66 我的任务工作台
 import * as dailyBoard from '../engine/dailyBoard.js' // S69 常态项目周视图/每日打卡
 import * as externalUsers from '../engine/externalUsers.js' // S82 项目级外部用户与邀请码
+import * as standingUsers from '../engine/standingExternalUsers.js' // S89 常驻外部用户
 
 export function registerApiRoutes(app) {
   const db = app.db
@@ -247,6 +248,23 @@ export function registerApiRoutes(app) {
 
   app.delete('/api/v1/projects/:id/external-users/:userId', async (req) =>
     ({ externalUser: externalUsers.revokeExternalUser(db, Number(req.params.id), Number(req.params.userId), req.member) }))
+
+  // —— S89（v0.99.15，K94）：常驻外部用户——名单登录可读（D1）；写（新增 / 改名 / 停用 / 补绑全部）仅系统管理员
+  //    （常驻跨项目生效，比 S82 发码的「牵头人或管理员」更严；engine 内判定 403/404/400 中文可直出） ——
+  app.get('/api/v1/admin/standing-external-users', async () =>
+    ({ standingExternalUsers: standingUsers.listStandingExternalUsers(db) }))
+
+  app.post('/api/v1/admin/standing-external-users', async (req, reply) =>
+    reply.status(201).send(standingUsers.addStandingExternalUser(db, req.body || {}, req.member)))
+
+  app.post('/api/v1/admin/standing-external-users/backfill', async (req) =>
+    standingUsers.backfillStandingExternalUsers(db, req.member))
+
+  app.patch('/api/v1/admin/standing-external-users/:id', async (req) =>
+    ({ standing: standingUsers.renameStandingExternalUser(db, Number(req.params.id), req.body || {}, req.member) }))
+
+  app.delete('/api/v1/admin/standing-external-users/:id', async (req) =>
+    ({ standing: standingUsers.revokeStandingExternalUser(db, Number(req.params.id), req.member) }))
 
   // —— 任务 / 里程碑 / 依赖 / 渠道 ——
 
