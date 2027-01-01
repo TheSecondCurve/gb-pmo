@@ -10,6 +10,7 @@ import { runReadOnlyQuery } from '../agent/sqlGuard.js'
 import { runWriteTool } from '../brain/bot/tools.js'
 import { runAgentLoop } from '../brain/bot/agent.js'
 import { getSetting, setSetting } from '../engine/settings.js'
+import { addDays, today } from '../db/time.js'
 
 // PRD S20 — 机器人指令通道·写路径面：直改回执（v0.46/K25）/ 记录型生效 / 护栏与有界循环对抗 / 审计·限额·去重。
 
@@ -322,12 +323,14 @@ describe('S20-2/S20-3 写路径分支（工具层：日期/责任人建议直改
     const taskId = ctx.db.prepare('SELECT id FROM tasks WHERE project_id = ? ORDER BY id').get(p.id).id
     const member = { id: ctx.members.lead.id, name: '张三', role: 'member' }
     const evt = { chatType: 'p2p', messageId: 'om_branch', text: '口述', ts: Date.now() }
+    // K16：相对日期——此前硬编码 2026-12-31，跨年后早于任务计划开始日（今天），被「计划开始日不能晚于计划结束日」拒绝（2027-01-01 线上实证）
+    const END = addDays(today(), 30)
 
     // 日期建议：合法 YYYY-MM-DD → 直改生效，回执带日期，事件 effective（decided_by=发令人）
-    const d = await runWriteTool(ctx.db, { kind: 'suggest_event', payload: { targetTaskId: taskId, targetField: 'plan_end_date', targetValue: '2026-12-31' } }, { member, evt })
+    const d = await runWriteTool(ctx.db, { kind: 'suggest_event', payload: { targetTaskId: taskId, targetField: 'plan_end_date', targetValue: END } }, { member, evt })
     expect(d.type).toBe('receipt')
-    expect(d.text).toContain('2026-12-31')
-    expect(ctx.db.prepare('SELECT plan_end_date FROM tasks WHERE id = ?').get(taskId).plan_end_date).toBe('2026-12-31')
+    expect(d.text).toContain(END)
+    expect(ctx.db.prepare('SELECT plan_end_date FROM tasks WHERE id = ?').get(taskId).plan_end_date).toBe(END)
     const dEvt = ctx.db.prepare('SELECT status, decided_by FROM project_events WHERE target_task_id = ? ORDER BY id DESC').get(taskId)
     expect(dEvt.status).toBe('effective')
     expect(dEvt.decided_by).toBe(member.id)

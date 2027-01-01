@@ -15,7 +15,7 @@ afterAll(() => ctx?.db.close())
 const fakeLlm = (handler) => ({ name: 'fake', complete: async (m) => handler(m) })
 
 describe('S52 事件驱动抽取缓冲', () => {
-  it('S52-1: 已绑定渠道的非 @ 群消息落缓冲（拒答语义不变）；未绑定/外部群/私聊不落', async () => {
+  it('S52-1: 已绑定渠道的非 @ 群消息落缓冲（拒答语义不变）；未绑定群/未登记外部群/私聊不落；外部专题群照常落（S88/K93）', async () => {
     ctx = await setupApp()
     const p = createProject(ctx.db, { name: '缓冲项目', typeCode: 'lianmai_365', leadMemberId: ctx.members.lead.id }, ctx.members.admin.id)
     upsertChannel(ctx.db, { platform: 'feishu', groupKey: 'oc_buf', channelType: 'dedicated', projectId: p.id })
@@ -35,9 +35,13 @@ describe('S52 事件驱动抽取缓冲', () => {
     // 未绑定群不落
     await handleBotEvent(ctx.db, msg.group('fs_zhang', 'oc_unbound', 'hello', { mentioned: false }), { send, secret: BOT_SECRET })
     expect(ctx.db.prepare('SELECT COUNT(*) AS n FROM im_buffer').get().n).toBe(1)
-    // 外部群不落
-    await handleBotEvent(ctx.db, msg.group('fs_zhang', 'oc_buf', '外部群消息', { mentioned: false, external: true }), { send, secret: BOT_SECRET })
+    // 未登记外部群不落（S88-1：未登记外部群仍拒答，不抓取任何内容）
+    await handleBotEvent(ctx.db, msg.group('fs_zhang', 'oc_unbound', '外部群消息', { mentioned: false, external: true }), { send, secret: BOT_SECRET })
     expect(ctx.db.prepare('SELECT COUNT(*) AS n FROM im_buffer').get().n).toBe(1)
+    // 已绑定为专题渠道的外部群照常落缓冲（S88-3：外部专题群与内部专题群同管线）
+    const rExt = await handleBotEvent(ctx.db, msg.group('fs_zhang', 'oc_buf', '外部群消息', { mentioned: false, external: true }), { send, secret: BOT_SECRET })
+    expect(rExt.result).toBe('refused_not_mentioned')
+    expect(ctx.db.prepare('SELECT COUNT(*) AS n FROM im_buffer WHERE group_key = ?').get('oc_buf').n).toBe(2)
   })
 
   it('S52-2: 抽取先排干缓冲产事件并标记消费；API 对账重拉同 id 跳过（不重复产事件、零 LLM）', async () => {
@@ -50,7 +54,8 @@ describe('S52 事件驱动抽取缓冲', () => {
     expect(chRes).toBeTruthy()
     const buf = ctx.db.prepare('SELECT * FROM im_buffer').all()
     expect(buf.every((r) => r.consumed_at !== null)).toBe(true)
-    const evt = ctx.db.prepare(`SELECT * FROM project_events WHERE project_id = ? AND source_ref = ?`).get(p.id, buf[0].message_id)
+    // S52-1 现有两条缓冲行（内部消息 + 外部专题群消息）；fakeLlm 不带 msgIndex 的事件归到批内最后一条——按 source_ref 反查
+    const evt = ctx.db.prepare(`SELECT * FROM project_events WHERE project_id = ? AND source_ref IN (SELECT message_id FROM im_buffer)`).get(p.id)
     expect(evt).toBeTruthy()
     expect(llmCalls).toBeGreaterThanOrEqual(1)
     // API 对账重拉同一 message_id（模拟连接器返回已消费消息）→ 跳过：不重复产事件、不再调 LLM
@@ -59,7 +64,7 @@ describe('S52 事件驱动抽取缓冲', () => {
     const before = ctx.db.prepare('SELECT COUNT(*) AS n FROM project_events').get().n
     const callsBefore = llmCalls
     const stats = await ingestMessages(ctx.db, { platform: 'feishu', channelType: 'dedicated', projectId: p.id }, [
-      { id: buf[0].message_id, speakerId: 'fs_zhang', text: '方案已发给客户', ts: buf[0].ts },
+      { id: evt.source_ref, speakerId: 'fs_zhang', text: '方案已发给客户', ts: buf[0].ts },
     ], { llm })
     expect(stats.bufferSkipped).toBe(1)
     expect(llmCalls).toBe(callsBefore) // 零 LLM

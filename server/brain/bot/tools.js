@@ -134,6 +134,13 @@ export async function runWriteTool(db, { kind, payload = {} }, ctx) {
       if (kind === 'record_event') return writeExternalRecord(db, payload, ctx)
       return refused('外部用户仅支持打卡与登记进展，该操作不可用', 'refused_permission')
     }
+    // S88（K93）：外部专题群成员「项目内收口」——非项目作用域的写类型一律拒绝；项目作用域类型校验并强制 projectId = 本群项目
+    // （第一道闸在 pipeline.makeExecTool 已禁 query/metric；此处把守写面。内部群 ctx.scopeProjectId 为空不生效）
+    if (ctx.scopeProjectId != null) {
+      const guard = scopeWriteGuard(db, kind, payload, ctx.scopeProjectId)
+      if (guard) return guard
+      if (kind !== 'bind_channel') payload = forceProjectScope(payload, ctx.scopeProjectId) // bind_channel 定义作用域本身，不强制
+    }
     if (kind === 'record_event') return writeRecordEvent(db, payload, ctx)
     if (kind === 'record_wiki') return await writeRecordWiki(db, payload, ctx)
     if (kind === 'bind_wiki') return await writeBindWiki(db, payload, ctx)
@@ -155,6 +162,43 @@ export async function runWriteTool(db, { kind, payload = {} }, ctx) {
 
 function refused(text, result = 'replied') {
   return { type: 'refused', text, result }
+}
+
+// —— S88（v0.99.14，K93）：外部专题群成员「项目内收口」写面守卫 ——
+
+/** 没有单一项目作用域的写类型：全局触发 / 快速立项（后者仅在未登记群有意义）一律拒绝。 */
+const SCOPED_REFUSED_KINDS = new Set(['trigger', 'quick_create_project'])
+/** propose 里没有单一项目作用域的 kind：立项 / 新建项目类型。 */
+const SCOPED_REFUSED_PROPOSALS = new Set(['create_project', 'create_project_type'])
+
+/**
+ * 收口守卫：①拒绝无项目作用域的类型；②校验 payload.projectId 与 items[].projectId 任一指向其他项目即拒绝。
+ * 返回 refused 结果或 null（放行，随后由 forceProjectScope 强制 projectId）。
+ * 任务 / 里程碑归属不在此处查库——强制 projectId 后由 applySuggestion / applyCheckin 既有「不属于该项目」校验兜底。
+ */
+function scopeWriteGuard(db, kind, payload, scopeProjectId) {
+  const P = Number(scopeProjectId)
+  const project = db.prepare('SELECT name FROM projects WHERE id = ?').get(P)
+  const scopeText = `外部群里只能操作本群项目「${project?.name ?? `#${P}`}」`
+  if (SCOPED_REFUSED_KINDS.has(kind)) return refused(`${scopeText}，该操作不可用（请到内部群或网页操作）。`, 'refused_permission')
+  if (kind === 'propose' && SCOPED_REFUSED_PROPOSALS.has(String(payload?.kind || ''))) {
+    return refused(`${scopeText}，立项类操作不可用（请到内部群或网页操作）。`, 'refused_permission')
+  }
+  if (kind === 'bind_channel') return null // 它定义作用域本身（牵头人 / 管理员改绑后收口随之切换），权限校验在 writeBindChannel
+  const items = Array.isArray(payload?.items) ? payload.items : []
+  const given = [payload?.projectId, ...items.map((it) => it?.projectId)]
+    .filter((v) => v !== undefined && v !== null && v !== '')
+  if (given.some((v) => Number(v) !== P)) return refused(`${scopeText}，该操作指向了其他项目。`, 'refused_permission')
+  return null
+}
+
+/** 把 projectId（含 items[] 每一项）强制为本群项目：缺省补齐、已校验相等的原值归一为数字 id。 */
+function forceProjectScope(payload, scopeProjectId) {
+  const P = Number(scopeProjectId)
+  const items = Array.isArray(payload?.items)
+    ? payload.items.map((it) => (it && typeof it === 'object' ? { ...it, projectId: P } : it))
+    : undefined
+  return { ...payload, projectId: P, ...(items ? { items } : {}) }
 }
 
 function writeRecordEvent(db, payload, ctx) {
@@ -384,8 +428,19 @@ function writeExternalRecord(db, payload, ctx) {
 function writeBindChannel(db, payload, ctx) {
   if (ctx.evt?.chatType !== 'group') return refused('群登记只在群聊里可用')
   const projectId = Number(payload.projectId)
-  const project = projectId ? db.prepare('SELECT id, name, lead_member_id FROM projects WHERE id = ?').get(projectId) : null
-  if (!project) return refused('projectId 必填且须为真实项目 id（先 query 查项目）')
+  let project = projectId ? db.prepare('SELECT id, name, lead_member_id FROM projects WHERE id = ?').get(projectId) : null
+  // S88（K93）：按项目名解析——未登记外部群的登记模式没有 query 工具，LLM 只能给项目名。精确（忽略大小写）优先 → 唯一包含；
+  //      多义 / 零命中拒绝且**不列项目名**（未登记外部群里可能有其他公司的人，不泄公司项目名），请对方给项目 id
+  if (!project && payload.projectName != null && String(payload.projectName).trim()) {
+    const key = String(payload.projectName).trim()
+    const like = `%${key.replace(/[\\%_]/g, (c) => `\\${c}`)}%`
+    const exact = db.prepare('SELECT id, name, lead_member_id FROM projects WHERE name = ? COLLATE NOCASE').all(key)
+    const hits = exact.length ? exact : db.prepare("SELECT id, name, lead_member_id FROM projects WHERE name LIKE ? ESCAPE '\\'").all(like)
+    if (hits.length > 1) return refused(`有多个项目名称匹配「${key}」，请告诉我项目 id（网页项目列表可查）`, 'refused_permission')
+    if (!hits.length) return refused(`没有找到名称包含「${key}」的项目，请确认项目名，或给我项目 id`, 'refused_permission')
+    project = hits[0]
+  }
+  if (!project) return refused('projectId 必填且须为真实项目 id（先 query 查项目；未登记的外部群里请给 projectName）')
   if (ctx.member.role !== 'admin' && project.lead_member_id !== ctx.member.id) {
     return refused('只有该项目的牵头人或系统管理员可以登记群，请 TA 来 @我登记', 'refused_permission')
   }

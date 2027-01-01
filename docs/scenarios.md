@@ -150,7 +150,7 @@
 | S20-4 | 当未绑定飞书账号私聊时只回绑定引导；有效绑定码 `/bind` 即绑定；过期/已用码明确失败 | 同上 |
 | S20-5 | 每条指令全审计（原文/意图/结果/LLM 次数）；message_id 去重；每成员每日限额可配只计 IM 面（platform != 'web'），超限礼貌拒绝（v0.25 口径对称） | 同上 |
 | S20-6 | 当群@发送者未绑定（含离职）时静默忽略留审计，不产生事件 | 同上 |
-| S20-7 | 当群含外部人员（chat.external）时一律拒答 | 同上 |
+| S20-7 | 外部群（chat.external）按登记状态分流：通用外部群一律拒答；未登记外部群对非成员拒答、对成员仅开登记模式（静默、不落缓冲、不回查引用；getChat 失败同按外部群处理）；已绑定为专题渠道的外部群放行，成员项目内收口、外部用户 S82 白名单 + Brief，群消息照常抽取（v0.99.14 修订，S88/K93；详见 S88-1） | 同上；`server/test/s88-external-group-channel.test.mjs` |
 | S20-8 | 当牵头人/系统管理员群内报名字登记项目且唯一命中时直接写入渠道绑定并回执（cursor=登记时刻；v0.46 起不再回确认卡，K25）；普通成员被拒并提示 | 同上 |
 | S20-9 | 当在未登记群 @机器人聊项目时可正常问答（无默认上下文，写需显式指项目）；关闭 answerUnregisteredGroups 后不响应 | 同上 |
 | S20-10 | 定时抽取跳过机器人已处理/已回复的消息（message_id 去重），同一消息不双入库 | 同上 |
@@ -533,7 +533,7 @@ Zeabur 前 Cloudflare 边缘 ~120s 即 524，GLM 大 JSON 稳态要约 2 分钟�
 
 | # | 验收标准 | 对应测试 |
 |---|---|---|
-| S52-1 | 当已绑定渠道（专题/通用）的群收到非 @ 机器人消息时，应在照常拒答（S20-16 语义不变）的同时落 `im_buffer` 行（message_id 去重）；未绑定群/外部群/私聊不落缓冲 | `server/test/s52-event-buffer.test.mjs` |
+| S52-1 | 当已绑定渠道（专题/通用）的群收到非 @ 机器人消息时，应在照常拒答（S20-16 语义不变）的同时落 `im_buffer` 行（message_id 去重）；未绑定群/私聊不落缓冲；未登记外部群不落、已绑定为专题渠道的外部群照常落（v0.99.14 修订，S88/K93） | `server/test/s52-event-buffer.test.mjs` |
 | S52-2 | 当抽取运行时，应先排干该渠道缓冲（按消息时刻升序喂既有入库管线）并标记 `consumed_at`；API 对账重拉到已消费 message_id 时应跳过（不重复产事件、不消耗 LLM） | `server/test/s52-event-buffer.test.mjs` |
 | S52-3 | 当缓冲排干过程失败时，行保持未消费（下轮重试）；已消费行超过 7 天滚动清理 | `server/test/s52-event-buffer.test.mjs` |
 | S52-4 | 当消息已被机器人指令处理/回复时（bot_commands 有 message_id 且非「未@忽略」行——忽略行不算已处理，正是缓冲要抽取的内容），既不去重缓冲也不进抽取（S20-10 口径不变）；缓冲消息仍受 S50 噪音预过滤约束 | `server/test/s52-event-buffer.test.mjs` |
@@ -904,10 +904,10 @@ S70 快速立项只能在已存在的群里触发（真人建群→加机器人�
 | S82-2 | `/join <码> [称呼]`（私聊与群内均可）：有效码 → 落行 active、称呼优先级 加入称呼 > 码备注 > 「外部用户#id」、used_count+1、审计、回执含项目名；码大小写不敏感、忽略连字符空格；成员账号不绑定；同项目已加入回执「你已是」且不消耗码；吊销后持新码重新加入恢复原行；无效 / 过期 / 停用 / 用尽 → 回执且不落行；项目终态 → 回执；与成员 `/bind` 互不串台 | 同上 |
 | S82-3 | 抽取面自动打卡（主路径）：已绑定外部用户的打卡消息（不@机器人）→ 闸门放宽为「成员或外部用户」，落打卡行（operator_external_id、operator_member_id 空）+ 事件 speaker_external_id / speaker_label=外部称呼 + 审计 externalUserId；其余闸门不变（重放不复活、当日已有记录不覆盖、不适用日降级）；未绑定维持降级（S69-9 不变）；已吊销视同未识别；身份只在绑定项目内有效 | 同上 |
 | S82-4 | 抽取面具名归档：record 事件 speaker_label=外部称呼、speaker_external_id 落值；unknownSpeakers 不计；通用群路由到项目后同样解析；责任人建议对外部发言人不产；K50 其余字段建议闸门不因外部身份改变 | 同上 |
-| S82-5 | 机器人对话面（受限）：所属项目专题群 @机器人——`checkin_task`（taskId / 任务名 / items 批量）与 `record_event` 直接生效并回执，操作人与归因同 S82-3；payload 指向别的项目拒绝（强制定域）；其余写类型与读工具（query / metric / brief / morning / recent_chat / minutes / trigger…）代码层拒绝（模型被诱导输出也不执行）；system prompt 不含 schema 与成员能力；每日限额按 open_id 计、与成员同值；私聊仅 `/join` 与 `/help` | 同上 |
-| S82-6 | 周视图与门禁：格子 operatorName 显示外部称呼、出参 operatorExternalId；非绑定项目专题群 @机器人 → `ignored_unbound`（既有口径）；`/help` 对外部用户只列其能力；未绑定账号其余斜杠命令维持既有引导 | 同上 |
+| S82-5 | 机器人对话面（受限）：所属项目专题群 @机器人——`checkin_task`（taskId / 任务名 / items 批量）与 `record_event` 直接生效并回执，操作人与归因同 S82-3；payload 指向别的项目拒绝（强制定域）；读工具开放 `inventory` 与 `brief`（强制定域，v0.99.14 修订，S88/K93）；其余写类型与读工具（query / metric / morning / recent_chat / minutes / trigger…）代码层拒绝（模型被诱导输出也不执行）；system prompt 不含 schema 与成员能力；每日限额按 open_id 计、与成员同值；私聊仅响应 `/join` 与 `/help`，其余静默 `ignored_external`（v0.99.14 修订） | 同上 |
+| S82-6 | 周视图与门禁：格子 operatorName 显示外部称呼、出参 operatorExternalId；非绑定项目专题群 @机器人 → `ignored_unbound`（既有口径）；`/help` 对外部用户只列其能力（打卡 / 登记 / 本项目 Brief / 加入其他项目）；未绑定账号其余斜杠命令维持既有引导 | 同上 |
 | S82-7 | 管理面（Web）：名单登录可读（含已吊销）；邀请码列表不含码本身；停用码 / 改称呼（≤30 字，不回改历史快照）/ 吊销（status=revoked，历史保留，不可再打卡与归因）仅牵头人 / 管理员，跨项目 id 404；项目详情页「外部用户」卡片（名单 / 改称呼 / 吊销 / 生成邀请码只显示一次 / 停用未用码）；项目硬删除连带清理两张新表 | 同上 + `src/smoke.test.tsx` |
-| S82-8 | 安全边界：飞书跨租户「外部群」机器人仍拒答（S20-7 不变）；邀请码 hash 对 Agent SQL 与机器人 query 不可读；外部用户不进 members（无登录 / PAT / 不进责任人候选）；`bot_bind_codes` 与成员绑定流程零改动 | 同上 |
+| S82-8 | 安全边界：飞书跨租户「外部群」仅在已绑定为项目专题渠道时放行（未登记 / 通用外部群仍拒答，v0.99.14 修订，S88/K93；外部用户不再要求与机器人同租户）；邀请码 hash 对 Agent SQL 与机器人 query 不可读；外部用户不进 members（无登录 / PAT / 不进责任人候选）；`bot_bind_codes` 与成员绑定流程零改动 | 同上 |
 
 ## S83（P0）— 销售（机器人·销售群）— 每日汇总播报目标进度（v0.98；v0.99.1 修订：目标节永不缺席；v0.99.7 修订：总目标 + 个人目标明细）
 
@@ -969,6 +969,22 @@ v0.99.7（K89）：表上「目标对象」留空（或填 总计/全组/合计 
 |---|---|---|
 | S87-1 | 完整快照门控（部分 `records` 无 `fullSnapshot:true` 绝不冲销其它行）；仅冲销 `synced_record_id` 非空且源表缺失、尚未退款冲销的行（未推送行不动、幂等不重写），写 `amount=0` 与专属标记 note，早报单数金额自动排除；不增删行，summary 仍为原 7 键 | `server/test/s87-delete-as-refund.test.mjs` |
 | S87-2 | 带专属标记的冲销行源 `record_id` 重现且金额 >0 时自动还原金额与备注并重新计入早报，重跑幂等；金额 0 / 仍处 K91 退款态不恢复 | 同上 |
+
+## S88（P0）— 成员 / 外部用户（飞书外部群 / 机器人）— 外部群作为项目专题群：项目内收口问答、正常抽取、外部用户群内问答、私聊静默（v0.99.14）
+
+含跨公司成员的飞书外部群按登记状态分流：通用外部群仍拒答、未登记外部群对非成员拒答；已绑定为专题渠道的外部群放行——成员「项目内收口」（禁全库 SQL 与跨项目读写，写强制 / 校验本群项目），外部用户 S82 白名单 + 项目 Brief，群消息照常抽取；未登记外部群对成员开「登记模式」（登记 / 快速立项，无读工具）；私聊对外部用户只留 `/join` `/help`，其余静默。决策见 design.md K93。
+
+| # | 验收标准 | 对应测试 |
+|---|---|---|
+| S88-1 | 通用外部群任何人拒答；未登记外部群非成员拒答（静默 `refused_external`、零发送、不落缓冲、不回查引用——不抓取任何内容），非 @ 消息任何人不落缓冲；成员登记模式受 `answerUnregisteredGroups` 约束、关闭后 `refused_unregistered` 不落渠道行 | `server/test/s88-external-group-channel.test.mjs` |
+| S88-2 | 登记模式（未登记外部群 · 成员）：受 `answerUnregisteredGroups` 约束；按项目名登记（精确 → 唯一包含；多义 / 零命中拒绝且不列项目名）；非牵头人 / 非管理员 refused_permission；`/init` 可用；无读工具、prompt 不含 schema；非成员静默 | 同上 |
+| S88-3 | 外部专题群抽取：非 @ 消息落 `im_buffer`（含引用文本）；`runExtraction` 排干后事件 / 打卡按内部专题群同管线产生 | 同上 |
+| S88-4 | 成员收口读：`query` / `metric` 不执行并回说明；`brief` / `inventory` / `morning` 强制本群项目、显式他项目拒绝；system prompt 不含 schema 与 query / metric / create_project / trigger 行 | 同上 |
+| S88-5 | 成员收口写：`trigger` / `quick_create_project` / propose `create_project` / `create_project_type` 拒绝；其余类型 projectId 缺省强制本群项目、显式他项目（含 `items[]`）拒绝；`suggest_event` 目标属他项目拒绝；本项目内登记 / 建任务 / 改状态正常生效 | 同上 |
+| S88-6 | 成员斜杠：`/my` `/risk` 回「外部群不提供跨项目视图」；`/morning` `/tasks` `/week` 定域本群；`/init` 维持「本群已绑定」拒绝；`/help` 标明外部群规则 | 同上 |
+| S88-7 | 外部用户 · 外部专题群：`inventory` / `brief` 强制本项目、`checkin_task` / `record_event` 生效归因外部身份；其余读写拒绝；绑定他项目或未绑定 → `ignored_unbound`；`/join` 在外部专题群可用 | 同上 |
+| S88-8 | 私聊静默：外部用户私聊非 `/join` `/加入` `/help` → 静默 `ignored_external`（零发送、LLM 零调用）；`/join` `/help` 正常；未绑定账号维持绑定引导 | 同上 |
+| S88-9 | 内部群零回归：内部专题群 / 未登记内部群 / 私聊成员行为、S82 白名单（除新增 brief）、引用回查与 v0.99.13 一致 | 同上（`s20-bot-*` / `s82` 既有用例全绿） |
 
 ## 必测清单（engineering-standards §4）
 
