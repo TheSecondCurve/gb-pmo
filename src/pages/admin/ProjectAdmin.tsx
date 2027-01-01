@@ -3,7 +3,7 @@ import { api } from '../../api'
 import { useStore } from '../../store'
 import { Badge, Btn, Card, Empty, Field, InlineText, Modal, Spinner, Tabs, inputCls } from '../../components/ui'
 import { fmtDateTime } from '../../fmt'
-import type { ChannelRow, Member, ProjectRow, ProjectType } from '../../types'
+import type { ChannelRow, Member, ProjectRow, ProjectType, StandingExternalUserRow } from '../../types'
 
 // S48（v0.53）：未分拣消息行（通用群低置信池）
 interface UnroutedRow { id: number; platform: string; groupKey: string; businessTime: number; speakerLabel: string | null; content: string }
@@ -19,6 +19,7 @@ export default function ProjectAdmin({ tab }: { tab: string }) {
       {tab === 'types' && <TypesTab />}
       {tab === 'quick-create' && <QuickCreateTab />}
       {tab === 'channels' && <ChannelsTab />}
+      {tab === 'external-users' && <StandingExternalUsersTab />}
       {tab === 'params' && <ParamsTab />}
     </div>
   )
@@ -461,6 +462,79 @@ function QuickCreateTab() {
       </Card>
       <p className="text-[12px] text-[var(--color-ink-soft)]">
         用法：飞书私聊机器人说「快速立项 项目名 [类型码]」——机器人建群（群名=项目名，机器人为群主）并把你与勾选成员拉进群、立项（类型清单任务实例化）、绑新群为专题渠道、在默认父页面下建知识页；群内 @机器人 /init 行为不变（S70）。
+      </p>
+    </div>
+  )
+}
+
+// —— Tab：常驻外部用户（S89，v0.99.15，K94）——管理员维护的跨项目名单：新建项目自动落 external_users 身份；
+//    加入即补绑全部在跑项目；改名同步各项目有效身份；停用只停后续自动绑定；「补绑全部」幂等。只插不覆盖。 ——
+
+function StandingExternalUsersTab() {
+  const { toast } = useStore()
+  const [rows, setRows] = useState<StandingExternalUserRow[] | null>(null)
+  const [form, setForm] = useState({ name: '', openId: '', platform: 'feishu' })
+  const load = async () => setRows((await api.standingExternalUsers()).standingExternalUsers)
+  useEffect(() => { void load() }, [])
+  if (!rows) return <Spinner />
+  const run = async (fn: () => Promise<void>) => { try { await fn() } catch (e) { toast((e as Error).message, 'bad') } }
+  const add = () => run(async () => {
+    const r = await api.addStandingExternalUser({ platform: form.platform as 'feishu' | 'wecom', openId: form.openId.trim(), name: form.name })
+    toast(`已设为常驻：${r.standing.name}，已绑定 ${r.bound} 个在跑项目`)
+    setForm({ name: '', openId: '', platform: 'feishu' })
+    await load()
+  })
+  const backfill = () => run(async () => {
+    const r = await api.backfillStandingExternalUsers()
+    toast(`补绑完成：新增 ${r.bound} 条身份`)
+    await load()
+  })
+  return (
+    <div className="space-y-4">
+      <Card title={`常驻外部用户（${rows.filter((s) => s.status === 'active').length}）：长期外部协作者——新建项目自动绑定，不用再发邀请码`}
+        actions={<Btn small onClick={() => void backfill()}>补绑全部在跑项目</Btn>}>
+        {rows.length === 0 ? <Empty hint="暂无常驻外部用户——在下方新增，或到项目页「外部用户」卡片点「设为常驻」" /> : (
+          <ul className="space-y-1 text-[13px]" data-testid="standing-external-user-list">
+            {rows.map((s) => (
+              <li key={s.id} className="flex items-center justify-between gap-2 border-b border-[var(--color-line)] py-1 last:border-0" data-testid="standing-external-user-row">
+                <span className="flex min-w-0 items-center gap-1" title={`${s.platform === 'feishu' ? '飞书' : '企微'} · ${s.openId}`}>
+                  <Badge tone="info">{s.platform === 'feishu' ? '飞书' : '企微'}</Badge>
+                  {s.status === 'active' ? (
+                    <InlineText value={s.name} placeholder="称呼" onSubmit={async (v) => { await api.renameStandingExternalUser(s.id, { name: v }); toast('称呼已同步到各项目有效身份'); await load() }} />
+                  ) : <span className="truncate">{s.name}</span>}
+                  <span className="num truncate text-[11px] text-[var(--color-ink-soft)]">{s.openId}</span>
+                </span>
+                <span className="flex shrink-0 items-center gap-2">
+                  <Badge tone={s.status === 'active' ? 'ok' : 'muted'}>{s.status === 'active' ? '有效' : '已停用'}</Badge>
+                  <span className="num text-[11px] text-[var(--color-ink-soft)]" title="在跑项目里的有效身份数">在跑项目 {s.activeProjects}</span>
+                  {s.status === 'active' ? (
+                    <Btn small kind="ghost" onClick={async () => {
+                      if (!confirm(`停用常驻外部用户「${s.name}」？之后新项目不再自动绑定；已有项目里的身份不受影响。`)) return
+                      await api.revokeStandingExternalUser(s.id); toast('已停用'); await load()
+                    }}>停用</Btn>
+                  ) : (
+                    <Btn small kind="ghost" onClick={async () => {
+                      const r = await api.addStandingExternalUser({ platform: s.platform, openId: s.openId, name: s.name })
+                      toast(`已恢复：补绑 ${r.bound} 个在跑项目`); await load()
+                    }}>恢复</Btn>
+                  )}
+                </span>
+              </li>
+            ))}
+          </ul>
+        )}
+        <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+          <select aria-label="常驻平台" className={inputCls + ' w-full sm:!w-28'} value={form.platform} onChange={(e) => setForm({ ...form, platform: e.target.value })}>
+            <option value="feishu">飞书</option>
+            <option value="wecom">企业微信</option>
+          </select>
+          <input aria-label="常驻称呼" className={inputCls + ' w-full sm:!w-40'} placeholder="称呼（如：Joy）" value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
+          <input aria-label="常驻 open_id" className={inputCls + ' w-full sm:flex-1'} placeholder="open_id（项目页「外部用户」行悬停可见）" value={form.openId} onChange={(e) => setForm({ ...form, openId: e.target.value })} />
+          <Btn kind="primary" onClick={() => void add()}>新增并绑定在跑项目</Btn>
+        </div>
+      </Card>
+      <p className="text-[12px] text-[var(--color-ink-soft)]">
+        规则：新增后立即绑定全部在跑项目，之后每个新建项目自动带上；改名同步到各项目有效身份；停用只停止后续自动绑定（已有项目身份不动，要收回请在项目页逐个吊销）；自动绑定只补缺失，不会复活项目页吊销过的身份。常驻外部用户仍是外部用户（能打卡 / 登记进展 / 看本项目 Brief，不能改任务、查其他项目、登录网页）。
       </p>
     </div>
   )

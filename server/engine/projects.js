@@ -6,6 +6,7 @@ import { audit } from './auth.js'
 import { memberName } from './members.js'
 import { resolveTypeForCreate, typeTaskItems, normalizeTypeTasks, normalizePromptText } from './projectTypes.js'
 import { parseCadence, cadenceLabel, cadenceWeekdays, weekdaysToCadence } from './dailyBoard.js'
+import { bindStandingUsersToProject } from './standingExternalUsers.js' // S89（K94）：常驻外部用户——立项事务内自动落身份
 
 const OPEN_STATUSES = ['active'] // S29（v0.28）三态：进行中→已结项/已取消
 const TERMINAL_STATUSES = ['closed', 'cancelled']
@@ -123,6 +124,8 @@ export function createProject(db, input, by) {
       speakerMemberId: by ?? null,
     })
     audit(db, { memberId: by, action: 'project.create', objectType: 'project', objectId: projectId, detail: { typeCode: type.code, kind, taskSource: source, tasks: titles.length, taskRefs: refCount, autoSchedule: Boolean(schedule) } })
+    // S89（K94）：常驻外部用户——同一事务内为新项目落全部有效常驻的身份（只插不覆盖；钩子抛错整事务回滚）
+    bindStandingUsersToProject(db, projectId, { now })
     return projectId
   })
   const id = created()

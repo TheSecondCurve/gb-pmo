@@ -71,6 +71,11 @@ export interface ExternalInviteRow {
   id: number; projectId: number; label: string | null; maxUses: number; usedCount: number
   expiresAt: number; createdAt: number; code?: string
 }
+/** S89（v0.99.15 K94）：常驻外部用户——管理员维护的跨项目名单，新建项目自动落 external_users 身份；activeProjects=在跑项目有效身份数。 */
+export interface StandingExternalUserRow {
+  id: number; platform: 'feishu' | 'wecom'; openId: string; name: string
+  status: 'active' | 'revoked'; revokedAt: number | null; createdAt: number; updatedAt: number; activeProjects: number
+}
 export interface ChannelRow {
   id: number; platform: 'feishu' | 'wecom'; groupKey: string; name?: string | null
   channelType: 'dedicated' | 'general'; projectId?: number | null; projectName?: string | null
