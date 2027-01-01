@@ -36,15 +36,37 @@ const HELP_WEB = `我是项目大脑 AI 助手，直接用自然语言使唤我�
 · 记忆：我记得本会话最近的对话，发 /new 立刻清空重新开始（也可左侧新建会话）
 · 命令：/new（别名 /clear，开新话题，清空上下文）、/morning、/tasks、/my、/week、/risk、/help`
 
-// S82（v0.97，K85）：外部用户专属帮助——白名单能力（打卡 / 登记进展 / 加入其他项目），不出现成员命令
+// S82（v0.97，K85）：外部用户专属帮助——白名单能力（打卡 / 登记进展 / 加入其他项目），不出现成员命令；
+// S88（K93）：读能力加本项目 Brief
 const HELP_EXTERNAL = `我是项目大脑机器人。你是本项目的**外部用户**，可以用：
 · 打卡：直接在群里说「看资讯打卡」「今天跳过 XX」（不用@我，我会自动记）；或 @我 说「XX打卡」「#12 完成」「今天 XX 跳过」（一条消息多项可一起说）
 · 登记进展：@我 说「登记进展：今天的素材已入库」「登记风险：…」（直接生效，记在你名下）
+· 看项目概况：@我 说「项目现在怎么样」「看下 Brief」——本项目的概况、进行中、近期进展、风险（只读）
 · 加入其他项目：发 /join <邀请码> [称呼]（向该项目牵头人索取，24 小时内有效）
 改任务状态、排期、建任务、查询其他项目或成员信息等操作仅项目成员可用。`
 
-export function helpText(surface, { external = false } = {}) {
+// S88（K93）：外部专题群成员帮助——成员能力去掉跨项目视图（/my /risk）与立项类，并标明外部群规则
+const HELP_IM_SCOPED = `我是项目大脑机器人。本群是**外部群**（含其他公司成员），我只能处理**本群项目**的事：
+· 查询/汇总：「项目现在怎么样」「列出任务」「今天的情况」（都只看本群项目）
+· 快捷命令（零等待）：/morning（本项目晨报）、/tasks（本项目任务盘点）、/week（本项目本周到期）
+· 登记：「登记进展：接口联调完成」「登记风险：等客户环境」（记录型，直接生效）
+· 变更：「把任务 #12 标为完成」「任务 #12 推迟到 2026-10-05」「任务 #12 转给小王」（直接生效并回执；一条指令可含多个变更，批量一次办完）
+· 项目维护：「建个任务：XXX」「加个里程碑：XX 验收」「更新项目优先级为高」（牵头人/管理员直接生效）；「取消项目」「结项」按既有口径生效
+· 记忆：我记得本会话最近的对话（约 2 小时内、群聊含他人发言），发 /new 立刻清空重新开始
+· 命令：/new（开新话题）、/morning、/tasks、/week、/help
+全库查询、其他项目、我的任务、全局风险、立项等：本群不可用（群里的回执外部人员都看得到），请到内部群或网页操作。`
+
+// S88（K93）：未登记外部群成员帮助——登记模式只做登记 / 快速立项，登记前无任何读能力
+const HELP_EXTERNAL_GROUP_BIND = `本群是**尚未登记的外部群**（含其他公司成员）。登记前我只能做两件事：
+· 登记为已有项目的专题群：该项目牵头人 / 系统管理员 @我 说「这是 XX 项目的群」——直接登记生效，之后群消息开始定时抽取归档
+· 快速立项：@我 发 /init [类型码]——群名做项目名、你当牵头人，一条链建项目 + 绑本群 + 建知识页
+· 其他：/new（开新话题）、/help
+查询、登记进展、变更任务等，要等本群登记为项目专题群之后才可用。`
+
+export function helpText(surface, { external = false, scoped = false, bindMode = false } = {}) {
   if (external) return HELP_EXTERNAL // S82：外部用户只列其可用能力（不含成员命令）
+  if (bindMode) return HELP_EXTERNAL_GROUP_BIND // S88：未登记外部群成员——登记模式
+  if (scoped) return HELP_IM_SCOPED // S88：外部专题群成员——项目内收口
   return surface === 'web' ? HELP_WEB : HELP_IM
 }
 
@@ -230,16 +252,27 @@ const SLASH_COMMANDS = {
   '/risk': { surfaces: ['im', 'web'], aliases: ['/风险'], run: slashRisk }, // S53
   '/help': {
     surfaces: ['im', 'web'],
-    run: (db, env, reply) => reply(helpText(env.surface, { external: Boolean(env.external || env.externalBound) }), { memberId: env.member?.id, intent: 'help', result: 'replied' }),
+    run: (db, env, reply) => {
+      const text = helpText(env.surface, { external: Boolean(env.external || env.externalBound), scoped: env.scopeProjectId != null, bindMode: Boolean(env.bindMode) })
+      // S88：未登记外部群附本群 chat_id——供牵头人 / 管理员改走网页项目页「绑定渠道」手填
+      const chatIdLine = env.bindMode && env.chatType === 'group' ? `\n本群 chat_id：${env.chatId}（也可在网页项目页「绑定渠道」填入）` : ''
+      return reply(text + chatIdLine, { memberId: env.member?.id, intent: 'help', result: 'replied' })
+    },
   },
 }
+
+// S88（K93）：登记模式（未登记外部群·成员）可用的斜杠命令；其余回登记引导（不进成员处理器、不查库）
+const BIND_MODE_SLASHES = new Set(['/init', '/help', '/new'])
+const BIND_MODE_GUIDE = '本群是尚未登记的外部群：登记前只支持 /init（快速立项）、/new、/help。请该项目牵头人或系统管理员 @我 说「这是 XX 项目的群」登记为项目专题群，之后即可使用其余命令。'
+// S88（K93）：外部专题群成员不提供的跨项目视图命令
+const SCOPED_DENIED_SLASHES = new Set(['/my', '/risk'])
 
 /** 斜杠分发：确定性文法（绑定码等凭据不进 LLM）；不认识的命令回提示 + 本面能力清单。文本出口经 reply 投递。 */
 export async function runSlash(db, env, reply) {
   const parts = env.text.split(/\s+/)
   const cmd = parts[0].toLowerCase()
   const entry = Object.entries(SLASH_COMMANDS).find(([name, spec]) => name === cmd || spec.aliases?.includes(cmd))
-  const externalView = { external: Boolean(env.external || env.externalBound) }
+  const externalView = { external: Boolean(env.external || env.externalBound), scoped: env.scopeProjectId != null, bindMode: Boolean(env.bindMode) }
   if (entry && !entry[1].surfaces.includes(env.surface)) {
     return reply(`命令 ${cmd} 在本入口不可用。${helpText(env.surface, externalView)}`, { memberId: env.member?.id, intent: 'help', result: 'replied' })
   }
@@ -249,6 +282,14 @@ export async function runSlash(db, env, reply) {
   // S82：项目外部用户只开放 /join 与 /help——成员斜杠（/my /morning /init …）不进其处理器（否则会回成员绑定引导）
   if (env.external && !env.member && entry[0] !== '/join' && entry[0] !== '/help') {
     return reply(`外部用户仅支持打卡与登记进展（自然语言 @我 即可），命令 ${cmd} 不可用。发 /help 看你能做什么。`, { intent: cmd, result: 'refused_permission' })
+  }
+  // S88：未登记外部群成员（登记模式）只开 /init /help /new——其余命令没有读能力可支撑，回登记引导
+  if (env.bindMode && !BIND_MODE_SLASHES.has(entry[0])) {
+    return reply(BIND_MODE_GUIDE, { memberId: env.member?.id, intent: cmd, result: 'replied' })
+  }
+  // S88：外部专题群成员——/my /risk 是跨项目视图（个人全部项目 / 全局风险板），外部群里不提供
+  if (env.scopeProjectId != null && SCOPED_DENIED_SLASHES.has(entry[0])) {
+    return reply('外部群不提供跨项目视图（/my、/risk）——请到内部群或网页查看。', { memberId: env.member?.id, intent: cmd, result: 'refused_permission' })
   }
   return entry[1].run(db, { ...env, args: parts.slice(1).join(' ') }, reply)
 }
@@ -281,11 +322,17 @@ const noLlmText = (surface) => surface === 'web'
 
 // —— 工具执行器（读自由写收敛；两入口共用，此前在两个编排层逐字重复） ——
 
-// S82（v0.97，K85）：外部用户工具白名单（代码层，不依赖提示词）——读仅 inventory（定域到绑定项目），
+// S82（v0.97，K85）：外部用户工具白名单（代码层，不依赖提示词）——读仅 inventory / brief（定域到绑定项目，S88 加 brief），
 // 写仅 checkin_task / record_event（tools.runWriteTool 二次把守 + 项目强制定域）；其余读工具一律回「不可用」说明，
 // 其余写类型返回 refused 回执（不执行）。模型被诱导输出这些动作也不会产生任何副作用。
-const EXTERNAL_DENIED_READ = '外部用户不可用该动作：你只能查看本项目任务清单（inventory）、打卡（checkin_task）与登记进展（record_event）。请如实告知用户该操作仅项目成员可用。'
+const EXTERNAL_DENIED_READ = '外部用户不可用该动作：你只能查看本项目任务清单（inventory）与项目 Brief、打卡（checkin_task）与登记进展（record_event）。请如实告知用户该操作仅项目成员可用。'
 const EXTERNAL_WRITE_KINDS = new Set(['checkin_task', 'record_event'])
+// S88（K93）：未登记外部群成员「登记模式」——零读工具，写仅登记 / 快速立项；越界动作回说明（不执行）
+const BIND_MODE_WRITE_KINDS = new Set(['bind_channel', 'quick_create_project'])
+const BIND_MODE_DENIED = '本群是尚未登记的外部群：只能把本群登记为已有项目的专题群（bind_channel）或快速立项（quick_create_project），该动作不可用。请如实告知用户本群尚未登记。'
+// S88（K93）：外部专题群成员「项目内收口」——全库 SQL / 指标不可用；brief / inventory / morning 强制或校验本群项目
+const SCOPED_DENIED_READ = '外部群不可用该动作：本群含其他公司成员，不能跑全库 SQL 或全局指标——只能看本群项目（brief / inventory / morning）。请如实告知用户，跨项目查询请到内部群或网页。'
+const SCOPED_READ_KINDS = new Set(['brief', 'inventory', 'morning'])
 
 export function makeExecTool(db, env, { llm, sqlLog = [], fetchChat, push, botSecret } = {}) {
   return async (parsed) => {
@@ -297,7 +344,14 @@ export function makeExecTool(db, env, { llm, sqlLog = [], fetchChat, push, botSe
           return `任务盘点失败：${e.message}`
         }
       }
-      if (parsed.action === 'query' || parsed.action === 'metric' || parsed.action === 'brief' || parsed.action === 'morning' || parsed.action === 'recent_chat' || parsed.action === 'minutes') {
+      if (parsed.action === 'brief') { // S88：外部用户读能力加项目 Brief——强制定域绑定项目，显式给了别的 projectId 也忽略
+        try {
+          return JSON.stringify(runBriefTool(db, env.external.projectId)).slice(0, 6000)
+        } catch (e) {
+          return `Brief 失败：${e.message}`
+        }
+      }
+      if (parsed.action === 'query' || parsed.action === 'metric' || parsed.action === 'morning' || parsed.action === 'recent_chat' || parsed.action === 'minutes') {
         return EXTERNAL_DENIED_READ
       }
       if (parsed.action === 'write') {
@@ -309,6 +363,28 @@ export function makeExecTool(db, env, { llm, sqlLog = [], fetchChat, push, botSe
         })
       }
       return '未知动作'
+    }
+    // S88 登记模式（未登记外部群·成员）：工具白名单只有两类写，任何读动作与其余写类型一律回说明——模型被诱导也无数据可泄。
+    //      注意写动作在 agent 循环里即终止、工具返回值直接作回执，故拒绝写必须返回结构化 refused（字符串会被当成「操作完成」）
+    if (env.bindMode) {
+      if (parsed.action === 'write') {
+        if (!BIND_MODE_WRITE_KINDS.has(parsed.kind)) return { type: 'refused', text: BIND_MODE_DENIED, result: 'refused_permission' }
+        return runWriteTool(db, { kind: parsed.kind, payload: parsed.payload }, {
+          member: env.member, evt: env.evt, llm, sourcePlatform: env.platform,
+        })
+      }
+      return BIND_MODE_DENIED
+    }
+    // S88 收口模式（外部专题群·成员）：全库 SQL / 指标不可用；brief / inventory / morning 显式指向他项目即拒绝，否则强制本群项目。
+    //      写类型的项目作用域在 tools.runWriteTool 的 scopeWriteGuard 把守（ctx.scopeProjectId）
+    if (env.scopeProjectId != null) {
+      if (parsed.action === 'query' || parsed.action === 'metric') return SCOPED_DENIED_READ
+      if (SCOPED_READ_KINDS.has(parsed.action)) {
+        if (parsed.projectId !== undefined && parsed.projectId !== null && Number(parsed.projectId) !== Number(env.scopeProjectId)) {
+          return `外部群里只能查看本群项目（id=${env.scopeProjectId}）的数据，已拒绝跨项目读取。请如实告知用户，其他项目请到内部群或网页查看。`
+        }
+        parsed = { ...parsed, projectId: env.scopeProjectId }
+      }
     }
     if (parsed.action === 'query') {
       try {
@@ -366,8 +442,9 @@ export function makeExecTool(db, env, { llm, sqlLog = [], fetchChat, push, botSe
     }
     if (parsed.action === 'write') {
       // S64：push/botSecret 仅 IM 适配器注入（web 会话无——init_assign 等异步回推工具据此判面）
+      // S88：scopeProjectId——外部专题群成员的项目内收口作用域（tools.runWriteTool 据此把守，内部群为 null 不生效）
       return runWriteTool(db, { kind: parsed.kind, payload: parsed.payload }, {
-        member: env.member, evt: env.evt, llm, sourcePlatform: env.platform, push, botSecret,
+        member: env.member, evt: env.evt, llm, sourcePlatform: env.platform, push, botSecret, scopeProjectId: env.scopeProjectId ?? null,
       })
     }
     return '未知动作'
@@ -377,7 +454,8 @@ export function makeExecTool(db, env, { llm, sqlLog = [], fetchChat, push, botSe
 // —— 主入口：统一会话管线 ——
 
 /**
- * @param {object} env   会话信封 { surface:'im'|'web', platform, chatId, chatType, member, channel?,
+ * @param {object} env   会话信封 { surface:'im'|'web', platform, chatId, chatType, member, channel?, external?(S82 外部用户),
+ *                       scopeProjectId?(S88 外部专题群成员收口作用域), bindMode?(S88 未登记外部群成员登记模式),
  *                       text, ts, messageId?, senderOpenId?, evt?(原始 IM 事件，写工具取快照/引用) }
  * @param {object} opts  { llm(测试注入), history(适配器装配的多轮上下文), reply(text,patch)→Promise,
  *                       systemPrompt(字符串), detailExtra(适配器附加审计细节，如 historyDegraded),

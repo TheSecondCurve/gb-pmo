@@ -311,7 +311,7 @@ export async function patchPost(cfg, messageId, content) {
   return patchMessage(cfg, messageId, 'post', content)
 }
 
-/** 群信息（external 字段用于 S20-7 外部群拒答；调用方负责缓存）。 */
+/** 群信息（external 字段供指令层按登记状态分流——S20-7/S88：未登记外部群拒答、外部专题群放行；调用方负责缓存）。 */
 /** S81（v0.95，K81）：群成员分页拉取（名册初始化用）——返回 [{openId, name}]（含外部成员展示名）。 */
 export async function fetchChatMembers(cfg, chatId, { pageSize = 50 } = {}) {
   const out = []
