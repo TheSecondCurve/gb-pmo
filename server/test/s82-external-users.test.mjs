@@ -361,17 +361,20 @@ describe('S82 项目级外部身份与邀请码', () => {
       expect(r.out.result, kind).toBe('refused_permission')
     }
 
-    // ⑤ 读工具代码层拒绝：query 自由 SQL / metric / brief / morning / recent_chat / minutes
+    // ⑤ 读工具代码层拒绝：query 自由 SQL / metric / morning / recent_chat / minutes（S88/K93 起 brief 放行，强制定域本项目）
     const c5 = await send([
       JSON.stringify({ action: 'query', sql: 'SELECT name FROM members' }),
       JSON.stringify({ action: 'reply', text: '外部用户不可用该动作' }),
     ])
     expect(c5.out.result).toBe('replied')
     expect(c5.calls[1].at(-1).content).toContain('工具结果：外部用户不可用')
-    for (const action of ['metric', 'brief', 'morning', 'recent_chat', 'minutes']) {
+    for (const action of ['metric', 'morning', 'recent_chat', 'minutes']) {
       const r = await send([JSON.stringify({ action, id: 'overdue_tasks', projectId: delivery.id }), JSON.stringify({ action: 'reply', text: '不可用' })], 'ou_wang', 'oc_d1', `诱导读 ${action}`)
       expect(r.calls[1].at(-1).content, action).toContain('外部用户不可用')
     }
+    const c5b = await send([JSON.stringify({ action: 'brief', projectId: delivery.id }), JSON.stringify({ action: 'reply', text: '项目概况' })])
+    expect(c5b.calls[1].at(-1).content).not.toContain('外部用户不可用')
+    expect(c5b.calls[1].at(-1).content).toContain('私域营运常态') // 显式给了别的项目 id 也强制回到绑定项目
 
     // ⑥ 每日限额：按 open_id 计、与成员同值（commandQuotaPerDay=2 → 第 3 条拒）
     ext.consumeInvite(db, ext.issueInvite(db, routine.id, {}, m.lead).code, { platform: 'feishu', openId: 'ou_quota', name: '限额同学' })
@@ -381,12 +384,12 @@ describe('S82 项目级外部身份与邀请码', () => {
     expect(outs.map((o) => o.out.result)).toEqual(['replied', 'replied', 'refused_quota'])
     expect(outs[2].text).toContain('额度')
 
-    // ⑦ 私聊：外部用户只能 /join 与 /help；自然语言回执引导到项目群（零 LLM）
+    // ⑦ 私聊：外部用户只响应 /join 与 /help；自然语言与其余斜杠一律静默 ignored_external（S88/K93，v0.99.14 修订；零 LLM 零发送）
     const rec = recorder()
     const { llm, calls } = scriptedLlm(JSON.stringify({ action: 'reply', text: '不该被调用' }))
     const outP = await handleBotEvent(db, p2p('ou_wang', '看资讯打卡'), { llm, send: rec.send, secret: SECRET })
-    expect(outP.result).toBe('guidance')
-    expect(rec.sent.map(textOf).join('\n')).toContain('项目群')
+    expect(outP.result).toBe('ignored_external')
+    expect(rec.sent).toHaveLength(0)
     expect(calls).toHaveLength(0)
     const recH = recorder()
     const outH = await handleBotEvent(db, p2p('ou_wang', '/help'), { send: recH.send, secret: SECRET })
@@ -427,6 +430,7 @@ describe('S82 项目级外部身份与邀请码', () => {
     const h1 = recH1.sent.map(textOf).join('\n')
     expect(h1).toContain('打卡')
     expect(h1).toContain('登记')
+    expect(h1).toContain('Brief') // S88/K93：外部用户读能力加项目 Brief
     expect(h1).not.toContain('/init')
     expect(h1).not.toContain('立项')
     const recH2 = recorder()
@@ -520,10 +524,11 @@ describe('S82 项目级外部身份与邀请码', () => {
     expect(db.prepare('SELECT COUNT(*) AS n FROM task_day_records WHERE task_id = ?').get(t.id).n).toBe(0)
   })
 
-  it('S82-8: 安全边界——飞书外部群仍拒答；邀请码 hash 对 Agent SQL 与机器人 query 不可读；外部用户不进 members，成员绑定流程零改动', async () => {
+  it('S82-8: 安全边界——飞书未登记外部群仍拒答；邀请码 hash 对 Agent SQL 与机器人 query 不可读；外部用户不进 members，成员绑定流程零改动', async () => {
     const db = ctx.db
     const m = ctx.members
-    // 飞书跨租户「外部群」：S20-7 安全不变量不动——/join 也不响应
+    // 飞书跨租户「外部群」：S88/K93（v0.99.14）起按登记状态分流——未登记外部群仍拒答（/join 也不响应）；
+    // 已绑定为专题渠道的外部群放行、/join 可用，见 s88-external-group-channel S88-1 / S88-7
     const rec = recorder()
     const out = await handleBotEvent(db, group('ou_wang', 'oc_ext', `/join ${ext.issueInvite(db, routine.id, {}, m.lead).code}`, { mentioned: true, external: true }), { send: rec.send, secret: SECRET })
     expect(out.result).toBe('refused_external')
