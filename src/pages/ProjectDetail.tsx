@@ -386,7 +386,7 @@ export default function ProjectDetail({ id }: { id: number }) {
         </Card>
 
         {/* S82（v0.97 K85）：项目外部用户——不在成员表里的协作者经邀请码绑定到本项目，可在本群打卡 / 报进展；
-            名单登录可读，生成邀请码 / 改称呼 / 吊销 / 停用码仅牵头人 / 管理员 */}
+            名单登录可读，生成邀请码 / 改称呼 / 吊销 / 停用码仅牵头人 / 管理员；「设为常驻」仅系统管理员（S89/K94） */}
         <Card title={`外部用户（${externalUsers.filter((u) => u.status === 'active').length}）`} actions={canManageChannels ? <Btn small onClick={() => setInviting(true)}>生成邀请码</Btn> : undefined}>
           {externalUsers.length === 0 && externalInvites.length === 0 ? <Empty hint="暂无外部用户——生成邀请码发给不在成员表里的协作者，对方向机器人 /join 后即可在本群打卡" /> : (
             <ul className="space-y-1 text-[13px]" data-testid="external-user-list">
@@ -401,6 +401,15 @@ export default function ProjectDetail({ id }: { id: number }) {
                   <span className="flex shrink-0 items-center gap-2">
                     <Badge tone={u.status === 'active' ? 'ok' : 'muted'}>{u.status === 'active' ? '有效' : '已吊销'}</Badge>
                     <span className="num text-[11px] text-[var(--color-ink-soft)]" title="加入时间">{fmtDateTime(u.boundAt)}</span>
+                    {member?.role === 'admin' && u.status === 'active' && (
+                      <Btn small kind="ghost" title="设为常驻：立即绑定全部在跑项目，之后每个新建项目自动带上（S89）" onClick={async () => {
+                        if (!confirm(`把「${u.name}」设为常驻外部用户？将立即绑定全部在跑项目，之后每个新建项目自动带上。`)) return
+                        try {
+                          const r = await api.addStandingExternalUser({ platform: u.platform, openId: u.openId, name: u.name })
+                          toast(`已设为常驻：${r.standing.name}，已绑定 ${r.bound} 个在跑项目`)
+                        } catch (e) { toast((e as Error).message, 'bad') }
+                      }}>设为常驻</Btn>
+                    )}
                     {canManageChannels && u.status === 'active' && (
                       <Btn small kind="ghost" onClick={async () => {
                         if (!confirm(`吊销外部用户「${u.name}」？之后其群消息不再具名归档、打卡不再自动生效；历史记录保留。`)) return
