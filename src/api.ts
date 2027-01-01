@@ -138,6 +138,18 @@ export const api = {
   revokeExternalUser: (id: number, userId: number) =>
     req<{ externalUser: import('./types').ExternalUserRow }>('DELETE', `/api/v1/projects/${id}/external-users/${userId}`),
 
+  // S89（v0.99.15 K94）：常驻外部用户——名单登录可读；新增 / 改名 / 停用 / 补绑全部仅系统管理员
+  standingExternalUsers: () =>
+    req<{ standingExternalUsers: import('./types').StandingExternalUserRow[] }>('GET', '/api/v1/admin/standing-external-users'),
+  addStandingExternalUser: (p: { platform?: 'feishu' | 'wecom'; openId: string; name: string }) =>
+    req<{ standing: import('./types').StandingExternalUserRow; bound: number }>('POST', '/api/v1/admin/standing-external-users', p),
+  renameStandingExternalUser: (id: number, p: { name: string }) =>
+    req<{ standing: import('./types').StandingExternalUserRow }>('PATCH', `/api/v1/admin/standing-external-users/${id}`, p),
+  revokeStandingExternalUser: (id: number) =>
+    req<{ standing: import('./types').StandingExternalUserRow }>('DELETE', `/api/v1/admin/standing-external-users/${id}`),
+  backfillStandingExternalUsers: () =>
+    req<{ bound: number }>('POST', '/api/v1/admin/standing-external-users/backfill', {}),
+
   // S47（v0.52）：LLM 用量聚合（仅管理员）
   llmUsage: (days = 7) =>
     req<{ days: number; byPurpose: { purpose: string; calls: number; promptTokens: number; completionTokens: number; avgDurationMs: number | null; errors: number }[]; byDay: { day: string; calls: number; tokens: number; errors: number }[] }>(

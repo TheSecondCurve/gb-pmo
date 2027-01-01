@@ -7,6 +7,7 @@ export const ADMIN_SECTIONS: { key: string; label: string; tabs: { key: string; 
       { key: 'types', label: '项目类型' },
       { key: 'quick-create', label: '快速立项' },
       { key: 'channels', label: '渠道' },
+      { key: 'external-users', label: '常驻外部用户' }, // S89（v0.99.15，K94）：长期外部协作者名单，新建项目自动绑定
       { key: 'params', label: '阈值与推送' },
     ],
   },

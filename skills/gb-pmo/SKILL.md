@@ -644,6 +644,21 @@ client.sh action generate_person_digest '{}'
 | created_by | INTEGER | 签发人（项目牵头人或管理员） |
 | created_at | INTEGER |  |
 
+### standing_external_users
+
+| 列 | 类型 | 说明 |
+|---|---|---|
+| id | INTEGER |  |
+| platform | TEXT | feishu | wecom |
+| open_id | TEXT | 平台 open_id（服务端可信身份） |
+| name | TEXT | 称呼（各项目自动绑定时的缺省称呼；改名同步到各项目有效身份） |
+| status | TEXT | active=有效 revoked=已停用 |
+| revoked_at | INTEGER | 停用时刻（NULL=有效） |
+| revoked_by | INTEGER | 停用操作人（系统管理员） |
+| created_by | INTEGER | 加入名单的操作人 |
+| created_at | INTEGER |  |
+| updated_at | INTEGER |  |
+
 ## 枚举（值 ↔ 中文 label，双向对齐）
 
 - **memberRole**: admin=系统管理员、member=成员
