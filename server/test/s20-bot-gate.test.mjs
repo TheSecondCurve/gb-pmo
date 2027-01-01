@@ -93,9 +93,9 @@ describe('S20 机器人指令通道 — 群聊', () => {
     expect(botRow(ctx, evt.messageId).result).toBe('ignored_unbound')
   })
 
-  it('S20-7: 外部群一律拒答（安全不变量）', async () => {
+  it('S20-7: 未登记外部群对非成员静默拒答（v0.99.14/S88 起按登记状态分流：通用外部群任何人拒答、未登记外部群非成员拒答、成员仅进登记模式、外部专题群放行——见 s88）', async () => {
     const rec = recorder()
-    const out = await handleBotEvent(ctx.db, group('fs_zhang', 'oc_ext', '@bot 我的项目', { external: true }), { llm: scriptedLlm().llm, send: rec.send, secret: SECRET })
+    const out = await handleBotEvent(ctx.db, group('fs_nobody', 'oc_ext', '@bot 我的项目', { external: true }), { llm: scriptedLlm().llm, send: rec.send, secret: SECRET })
     expect(out.result).toBe('refused_external')
     expect(rec.sent).toHaveLength(0)
   })

@@ -95,7 +95,7 @@ async function connectReal(db, cfg, secret) {
     return { result: { started: false, reason: 'sdk-missing' } }
   }
 
-  // 群信息缓存：外部群判定（S20-7，失败按外部群拒收——fail-closed 安全不变量）
+  // 群信息缓存：外部群判定（S20-7；S88 起由 command.js 按登记状态分流，失败仍按外部群——fail-closed 宁严勿松）
   // + 群名下发（S70/v0.82，K66）：chatTitle 随事件进信封，快速立项/群登记回填渠道名。
   const chatInfoCache = new Map()
   async function chatInfo(chatId, chatType) {
@@ -137,8 +137,8 @@ async function connectReal(db, cfg, secret) {
         const text = rawText.replace(/^@\S+\s*/, '').trim()
         if (!text) return
         const info = await chatInfo(msg.chat_id, chatType)
-        // S78（v0.92，K78）：引用回复回查被引用原文（外部群不查；resolveQuote 内部降级 null，永不抛错）
-        const quote = !info.external && msg.parent_id ? await feishu.resolveQuote(cfg, msg.parent_id) : null
+        // S78（v0.92，K78）/ S88（v0.99.14，K93）：引用回查下沉到指令层——网关只注入回查能力与 parent_id，
+        // 由 command.js 按外部群登记状态决定是否回查（未登记外部群不抓取任何内容；resolveQuote 内部降级 null 永不抛错）
         await handleBotEvent(db, {
           messageId: msg.message_id,
           chatId: msg.chat_id,
@@ -149,8 +149,8 @@ async function connectReal(db, cfg, secret) {
           external: info.external,
           chatTitle: info.name,
           mentioned: resolveMention({ chatType, mentions: msg.mentions, rawText, botOpenId }),
-          quote: quote ? { messageId: quote.messageId, speakerId: quote.speakerId, text: quote.text } : null,
-        }, { send, patch, secret })
+          parentId: msg.parent_id || null,
+        }, { send, patch, secret, resolveQuote: (messageId) => feishu.resolveQuote(cfg, messageId) })
       } catch (e) {
         console.error('[bot] 消息处理失败:', e.message)
       }
